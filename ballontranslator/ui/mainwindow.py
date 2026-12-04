@@ -68,6 +68,7 @@ from .text_engine.effects.paint import (
 from .text_engine.pipeline_formatting import (
     AutoTateChuYokoThread,
     apply_auto_tate_chu_yoko,
+    apply_pipeline_font_size,
 )
 from .framelesswindow import FramelessWindow, FramelessMoveResize
 from .drawing_commands import RunBlkTransCommand
@@ -340,13 +341,12 @@ class MainWindow(mainwindow_cls):
         self.canvas.textstack_changed.connect(self.on_textstack_changed)
         self.canvas.run_blktrans.connect(self.on_run_blktrans)
         self.canvas.drop_open_folder.connect(self.dropOpenDir)
-        self.canvas.originallayer_trans_slider = self.bottomBar.originalSlider
-        self.canvas.editing_layer_opacity_slider = self.bottomBar.editingLayerSlider
         self.canvas.copy_src_signal.connect(self.on_copy_src)
         self.canvas.paste_src_signal.connect(self.on_paste_src)
 
         self.bottomBar.originalSlider.valueChanged.connect(self.canvas.setOriginalTransparencyBySlider)
         self.bottomBar.editingLayerSlider.valueChanged.connect(self.canvas.setEditingLayerOpacityBySlider)
+        self.canvas.toggle_layer_opacity.connect(self.bottomBar.toggle_layer_opacity)
         
         self.drawingPanel = DrawingPanel(self.canvas)
         self.textPanel = TextPanel(self.app)
@@ -1256,6 +1256,10 @@ class MainWindow(mainwindow_cls):
     def shortcutSelectAll(self):
         if self.centralStackWidget.currentIndex() == 0:
             if self.textPanel.isVisible():
+                if self.canvas.txtblkShapeControl.handle_shortcut(
+                    QKEY.Key_A, Qt.KeyboardModifier.ControlModifier,
+                ):
+                    return
                 self.st_manager.set_blkitems_selection(True)
 
     def shortcutSpace(self):
@@ -1270,6 +1274,10 @@ class MainWindow(mainwindow_cls):
 
     def shortcutDelete(self):
         if self.canvas.gv.isVisible():
+            if self.canvas.txtblkShapeControl.handle_shortcut(
+                QKEY.Key_Delete, Qt.KeyboardModifier.NoModifier,
+            ):
+                return
             self.canvas.delete_textblks.emit(1)
 
     def shortcutItalic(self):
@@ -1767,10 +1775,18 @@ class MainWindow(mainwindow_cls):
             LOGGER.debug('Manually saving...')
             self.saveCurrentPage(update_scene_text=True, save_proj=True, restore_interface=True, save_rst_only=False)
 
-    def saveCurrentPage(self, update_scene_text=True, save_proj=True, restore_interface=False, save_rst_only=False, keep_exist_as_backup=False):
+    def saveCurrentPage(
+        self,
+        update_scene_text: bool = True,
+        save_proj: bool = True,
+        restore_interface: bool = False,
+        save_rst_only: bool = False,
+        keep_exist_as_backup: bool = False,
+        save_result: bool = True,
+    ) -> bool:
         
         if not self.imgtrans_proj.img_valid:
-            return
+            return True
 
         if update_scene_text or save_proj:
             # Resolve text-transform editor state before both the canonical
@@ -1788,23 +1804,8 @@ class MainWindow(mainwindow_cls):
         
         if update_scene_text:
             self.st_manager.updateTextBlkList()
-        
-        if self.rightComicTransStackPanel.isHidden():
-            self.bottomBar.texteditChecker.click()
 
-        restore_textblock_mode = False
-        if pcfg.imgtrans_textblock:
-            restore_textblock_mode = True
-            self.bottomBar.textblockChecker.click()
-
-        hide_tsc = False
-        if self.st_manager.txtblkShapeControl.isVisible():
-            hide_tsc = True
-            self.st_manager.txtblkShapeControl.hide()
-
-        if not osp.exists(self.imgtrans_proj.result_dir()):
-            os.makedirs(self.imgtrans_proj.result_dir())
-
+        save_failed = False
         if save_proj:
             try:
                 self.imgtrans_proj.save(keep_exist_as_backup=keep_exist_as_backup)
@@ -1824,18 +1825,43 @@ class MainWindow(mainwindow_cls):
                         inpainted = self.imgtrans_proj.inpainted_array
                     if inpainted is not None:
                         self.imsave_thread.saveImg(inpainted_path, inpainted, save_params={'ext': pcfg.intermediate_imgsave_ext}, keep_alpha=self.imgtrans_proj.current_has_alpha())
-            except Exception as e:
-                LOGGER.error(f"Failed to save project files: {e}")
+            except Exception as error:
+                save_failed = True
+                LOGGER.error(f"Failed to save project files: {error}")
+                if not save_result:
+                    create_error_dialog(error, self.tr('Failed to save project files.'))
+
+        # Batch rendering writes the result later; keep dirty markers until IO finishes.
+        if not save_result:
+            return not save_failed
+
+        if self.rightComicTransStackPanel.isHidden():
+            self.bottomBar.texteditChecker.click()
+
+        restore_textblock_mode = False
+        if pcfg.imgtrans_textblock:
+            restore_textblock_mode = True
+            self.bottomBar.textblockChecker.click()
+
+        hide_tsc = False
+        if self.st_manager.txtblkShapeControl.isVisible():
+            hide_tsc = True
+            self.st_manager.txtblkShapeControl.hide()
+
+        if not osp.exists(self.imgtrans_proj.result_dir()):
+            os.makedirs(self.imgtrans_proj.result_dir())
 
         # Render the final result image properly
         try:
             img = self.canvas.render_result_img()
             imsave_path = self.imgtrans_proj.get_result_path(self.imgtrans_proj.current_img)
             self.imsave_thread.saveImg(imsave_path, img, self.imgtrans_proj.current_img, save_params={'ext': pcfg.imgsave_ext, 'quality': pcfg.imgsave_quality}, keep_alpha=self.imgtrans_proj.current_has_alpha())
-            self.canvas.setProjSaveState(False)
-            self.canvas.update_saved_undostep()
+            if not save_failed:
+                self.canvas.setProjSaveState(False)
+                self.canvas.update_saved_undostep()
         
         except Exception as e:
+            save_failed = True
             LOGGER.error(f"Failed to render and save result image: {e}")
 
         if restore_interface:
@@ -1849,10 +1875,12 @@ class MainWindow(mainwindow_cls):
                 self.canvas.block_selection_signal = True
                 for blk in sel_textitem:
                     blk.setSelected(True)
+                # Restore editing before selection refresh can rebuild its gizmo.
+                if editing_textitem is not None:
+                    editing_textitem.startEdit()
                 self.st_manager.on_incanvas_selection_changed()
                 self.canvas.block_selection_signal = False
-            if editing_textitem is not None:
-                editing_textitem.startEdit()
+        return not save_failed
         
     def to_trans_config(self):
         self.show_module_param_dialog('translator', pcfg.module.translator)
@@ -2098,7 +2126,7 @@ class MainWindow(mainwindow_cls):
                     blk.alignment = TextAlignment.Center
                 blk.vertical = False
 
-    def on_pagtrans_finished(self, page_index: int):
+    def on_pagtrans_finished(self, page_index: int) -> None:
         blk_list = self.imgtrans_proj.get_blklist_byidx(page_index)
         ffmt_list = None
         if len(self.backup_blkstyles) == self.imgtrans_proj.num_pages and len(self.backup_blkstyles[page_index]) == len(blk_list):
@@ -2135,6 +2163,7 @@ class MainWindow(mainwindow_cls):
                     if override_fnt_size or \
                         blk.font_size < 0:  # fall back to global font size if font size is not valid, it will be set to -1 for detected blocks
                         blk.font_size = gf.font_size
+                        apply_pipeline_font_size(blk)
                     elif blk._detected_font_size > 0 and not enable_detect:
                         blk.font_size = blk._detected_font_size
                     if override_fnt_stroke:
@@ -2169,6 +2198,7 @@ class MainWindow(mainwindow_cls):
                         blk.vertical = gf.vertical
                     if override_alignment:
                         blk.alignment = gf.alignment
+                        blk.fontformat.vertical_alignment = gf.vertical_alignment
                     elif enable_detect:
                         if blk.vertical:
                             blk.alignment = TextAlignment.Center
@@ -2216,21 +2246,38 @@ class MainWindow(mainwindow_cls):
                     pcfg.auto_tate_chu_yoko,
                 )
 
-            self.st_manager.auto_textlayout_flag = pcfg.let_autolayout_flag and \
-                (enable_detect or enable_translate)
-        
-        if page_index != self.pageList.currentIndex().row():
-            self.pageList.setCurrentRow(page_index)
-        else:
-            self.imgtrans_proj.set_current_img_byidx(page_index)
-            self.canvas.updateCanvas()
-            self.st_manager.updateSceneTextitems()
+        # A failed request can reach this handler with old translations still in
+        # the blocks. Check only the translation bit before fitting them: the
+        # default progress check also requires every other enabled stage to finish.
+        translation_failed = enable_translate and not self.imgtrans_proj.get_page_progress(
+            self.imgtrans_proj.idx2pagename(page_index), RunStatus.FIN_TRANSLATE
+        )
+        self.st_manager.auto_textlayout_flag = (
+            pcfg.let_autolayout_flag and not translation_failed and (
+                enable_detect or enable_translate
+                or (self._render_only and not self._run_imgtrans_wo_textstyle_update)
+            )
+        )
+        # Render-only fitting must not rewrite ordinary blocks with legacy wrapping.
+        self.st_manager.auto_textlayout_legacy = not self._render_only
+        try:
+            if page_index != self.pageList.currentIndex().row():
+                self.pageList.setCurrentRow(page_index)
+            else:
+                self.imgtrans_proj.set_current_img_byidx(page_index)
+                self.canvas.updateCanvas()
+                self.st_manager.updateSceneTextitems()
 
-        if not enable_detect and enable_translate:
-            for blkitem in self.st_manager.textblk_item_list:
-                blkitem.squeezeBoundingRect()
-
-        if page_index + 1 == self.imgtrans_proj.num_pages:
+            if not enable_detect and enable_translate and not translation_failed:
+                for blkitem in self.st_manager.textblk_item_list:
+                    if not blkitem.blk.translation.strip() or not blkitem.blk.get_text().strip():
+                        continue
+                    # Shrinking the measured frame would change the fitted flow.
+                    if self.st_manager.auto_textlayout_flag and (blkitem.blk.det_model == 'koharu' or blkitem.blk.bubble_layout):
+                        continue
+                    blkitem.squeezeBoundingRect()
+        finally:
+            # Partial or stopped runs must not refit later manual page reloads.
             self.st_manager.auto_textlayout_flag = False
 
         self.llmContextEditor.refresh_context()
@@ -2363,12 +2410,48 @@ class MainWindow(mainwindow_cls):
         finally:
             dialog.deleteLater()
 
+    def _save_before_render(self) -> bool:
+        self.st_manager.formatpanel.resolve_text_transform_edits_for_save()
+        project = self.imgtrans_proj
+        if not project.img_valid:
+            return self.imsave_thread.wait_for_saves(self)
+        page = project.current_img
+        draw_step = self.canvas.draw_undo_stack.index()
+        text_step = self.canvas.text_undo_stack.index()
+        current_paths = {
+            osp.splitext(project.get_mask_path())[0],
+            osp.splitext(project.get_inpainted_path())[0],
+        }
+        retry_background = bool(current_paths & self.imsave_thread.failed_paths)
+        if not self.saveCurrentPage(
+            save_proj=self.canvas.projstate_unsaved or retry_background,
+            save_rst_only=not (self.canvas.draw_change_unsaved() or retry_background),
+            save_result=False,
+        ):
+            return False
+        if not self.imsave_thread.wait_for_saves(self):
+            return False
+        input_dirs = {project.mask_dir(), project.inpainted_dir()}
+        if any(osp.dirname(path) in input_dirs for path in self.imsave_thread.failed_paths):
+            self.canvas.draw_undo_stack.resetClean()
+            self.canvas.setProjSaveState(True)
+            return False
+        # Worker results can still edit the page while the modal save dialog runs.
+        if (project is not self.imgtrans_proj or page != project.current_img
+                or draw_step != self.canvas.draw_undo_stack.index()
+                or text_step != self.canvas.text_undo_stack.index()):
+            LOGGER.warning('Page changed while saving; rendering was cancelled.')
+            return False
+        self.canvas.setProjSaveState(False)
+        self.canvas.update_saved_undostep()
+        return True
+
     def on_run_imgtrans(
         self,
-        continue_mode=False,
-        render_only=False,
-        pages_to_process=None,
-    ):
+        continue_mode: bool = False,
+        render_only: bool = False,
+        pages_to_process: Optional[List[str]] = None,
+    ) -> None:
         self.backup_blkstyles.clear()
         self._render_only = render_only
         self._render_global_format = (
@@ -2432,7 +2515,13 @@ class MainWindow(mainwindow_cls):
                 if not pcfg.module.keep_exist_textlines and not continue_mode:
                     self.imgtrans_proj.pages[page].clear()
         else:
-            self.st_manager.updateTextBlkList()
+            if all_disabled:
+                if not self._save_before_render():
+                    self._render_only = False
+                    self._render_global_format = None
+                    return
+            else:
+                self.st_manager.updateTextBlkList()
             for page_name in requested_pages:
                 blklist = self.imgtrans_proj.pages[page_name]
                 ffmt_list = []
