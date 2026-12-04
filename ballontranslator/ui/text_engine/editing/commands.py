@@ -1,15 +1,15 @@
 from difflib import SequenceMatcher
-from typing import Callable, List, Optional, Sequence, Union
+from typing import Callable, List, Optional, Sequence, Tuple, Union
 
 from qtpy.QtGui import QTextCharFormat, QTextCursor, QTextDocument
-from qtpy.QtCore import QPointF
+from qtpy.QtCore import QPointF, QRectF
 try:
     from qtpy.QtWidgets import QUndoCommand
 except:
     from qtpy.QtGui import QUndoCommand
 
 from ..item import TextBlkItem, TextBlock
-from ..annotations import prepare_ruby_insertion
+from ..annotations import insert_plain_text, prepare_ruby_insertion
 from ..rendering.indexing import _utf16_boundaries
 from .widgets import TransTextEdit, SourceTextEdit
 from ballontranslator.utils.fontformat import (
@@ -18,6 +18,7 @@ from ballontranslator.utils.fontformat import (
 )
 from ballontranslator.utils.text_effects import TextEffectStack
 from ballontranslator.utils.text_alpha_mask import TextAlphaMask
+from ballontranslator.utils.bubble_shape import BubbleShape
 from ...misc import doc_replace, doc_replace_no_shift
 from ..shape_control import TextBlkShapeControl
 from ...page_search_widget import PageSearchWidget, Matched
@@ -58,14 +59,18 @@ def propagate_user_edit(
             selection_end,
             QTextCursor.MoveMode.KeepAnchor,
         )
-    if isinstance(target_edit, TextBlkItem):
-        prepare_ruby_insertion(cursor, added_text)
     # During focus loss the paired editor may already have focus. Replaying
     # the edit must not publish it again as a new user action.
     in_redo_undo = target_edit.in_redo_undo
     target_edit.in_redo_undo = True
     try:
-        cursor.insertText(added_text)
+        if isinstance(target_edit, TextBlkItem):
+            prepare_ruby_insertion(cursor, added_text)
+            insert_plain_text(
+                cursor, added_text, vertical=target_edit.fontformat.vertical,
+            )
+        else:
+            cursor.insertText(added_text)
         cursor.endEditBlock()
         target_edit.old_undo_steps = target_edit.document().availableUndoSteps()
     finally:
@@ -138,6 +143,30 @@ def _replace_changed_text(
     finally:
         cursor.endEditBlock()
     return True
+
+
+BubbleShapeState = Tuple[Optional[BubbleShape], bool, Tuple[float, float, float, float]]
+
+
+class SetBubbleShapeCommand(QUndoCommand):
+    """Restore constraint activation, cubic nodes and logical frame together."""
+
+    def __init__(self, items: Sequence[TextBlkItem], before: Sequence[BubbleShapeState],
+                 after: Sequence[BubbleShapeState]) -> None:
+        super().__init__()
+        self.items, self.before, self.after = tuple(items), tuple(before), tuple(after)
+        if len(self.items) != len(self.before) or len(self.items) != len(self.after):
+            raise ValueError('bubble edit state must match its targets')
+
+    def _apply(self, states: Sequence[BubbleShapeState]) -> None:
+        for item, (shape, enabled, rect) in zip(self.items, states):
+            item.set_bubble_shape(shape, enabled, QRectF(*rect))
+
+    def redo(self) -> None:
+        self._apply(self.after)
+
+    def undo(self) -> None:
+        self._apply(self.before)
 
 
 class SetTextTransformCommand(QUndoCommand):
@@ -446,67 +475,81 @@ class ReshapeItemCommand(QUndoCommand):
 
 
 class RotateItemCommand(QUndoCommand):
-    def __init__(
-        self,
-        item: Union[TextBlkItem, List[TextBlkItem]],
-        new_angle: float = None,
-    ):
-        super(RotateItemCommand, self).__init__()
-        self.items = item if isinstance(item, list) else [item]
-        self.items = [item for item in self.items if item is not None]
-        self.item = self.items[0] if len(self.items) > 0 else None
-        self.old_angles = [item.rotation() for item in self.items]
-        if new_angle is None and self.item is not None:
-            new_angle = self.item.angle
-        self.new_angle = new_angle
+    """Commit a shared angle and restore each block's starting angle on undo."""
 
-    def redo(self):
-        for item in self.items:
-            item.setAngle(self.new_angle)
+    def __init__(self, before: Sequence[Tuple[TextBlkItem, float]], angle: float) -> None:
+        super().__init__()
+        self.before = tuple(before)
+        self.angle = angle
 
-    def undo(self):
-        for item, old_angle in zip(self.items, self.old_angles):
-            item.setAngle(old_angle)
+    def redo(self) -> None:
+        for item, _ in self.before:
+            item.setAngle(self.angle)
 
-    def mergeWith(self, command: QUndoCommand):
-        if not isinstance(command, RotateItemCommand):
-            return False
-        if self.items != command.items:
-            return False
-        self.new_angle = command.new_angle
-        return True
+    def undo(self) -> None:
+        for item, original in self.before:
+            item.setAngle(original)
 
 
 class AutoLayoutCommand(QUndoCommand):
-    def __init__(self, items: List[TextBlkItem], old_rect_lst: List, old_html_lst: List, trans_widget_lst: List[TransTextEdit]):
-        super(AutoLayoutCommand, self).__init__()
-        self.items = items
-        self.old_html_lst = old_html_lst
-        self.old_rect_lst = old_rect_lst
-        self.trans_widget_lst = trans_widget_lst
-        self.new_rect_lst = []
-        self.new_html_lst = []
-        for item in items:
-            self.new_html_lst.append(item.toHtml())
-            self.new_rect_lst.append(item.absBoundingRect(qrect=True))
-        self.counter = 0
+    """Group layout edits in native document history and restore their frames.
 
-    def redo(self):
-        self.counter += 1
-        if self.counter <= 1:
+    >>> callable(AutoLayoutCommand.undo)
+    True
+    """
+
+    def __init__(self, items: Sequence[TextBlkItem], editors: Sequence[TransTextEdit],
+                 layout: Callable[[TextBlkItem], Optional[bool]]) -> None:
+        super().__init__()
+        self.items, self.editors = tuple(items), tuple(editors)
+        self.before = [(item.absBoundingRect(qrect=True), item.fontformat.font_size) for item in items]
+        self.after: list[tuple[QRectF, float]] = []
+        self.changed: list[tuple[bool, bool]] = []
+        for item, editor in zip(self.items, self.editors):
+            old_steps = (item.document().availableUndoSteps(), editor.document().availableUndoSteps())
+            replaying = item.in_redo_undo, editor.in_redo_undo
+            item.in_redo_undo = editor.in_redo_undo = True
+            cursors = QTextCursor(item.document()), QTextCursor(editor.document())
+            for cursor in cursors:
+                cursor.beginEditBlock()
+            try:
+                layout(item)
+            finally:
+                for cursor in cursors:
+                    cursor.endEditBlock()
+                item.in_redo_undo, editor.in_redo_undo = replaying
+                item.updateUndoSteps()
+                editor.updateUndoSteps()
+            self.changed.append((item.old_undo_steps != old_steps[0], editor.old_undo_steps != old_steps[1]))
+            self.after.append((item.absBoundingRect(qrect=True), item.fontformat.font_size))
+        self.initial_redo = True
+
+    def _restore(self, states: Sequence[tuple[QRectF, float]], redo: bool) -> None:
+        for item, editor, (rect, size), changes in zip(self.items, self.editors, states, self.changed):
+            replaying = item.in_redo_undo, editor.in_redo_undo
+            item.in_redo_undo = editor.in_redo_undo = True
+            try:
+                item.fontformat.font_size = size
+                for target, changed in zip((item, editor), changes):
+                    if changed:
+                        if redo:
+                            target.document().redo()
+                        else:
+                            target.document().undo()
+                item.setRect(rect)
+            finally:
+                item.in_redo_undo, editor.in_redo_undo = replaying
+                item.updateUndoSteps()
+                editor.updateUndoSteps()
+
+    def redo(self) -> None:
+        if self.initial_redo:
+            self.initial_redo = False
             return
-        for item, trans_widget, html, rect  in zip(self.items, self.trans_widget_lst, self.new_html_lst, self.new_rect_lst):
-            trans_widget.setPlainText(item.toPlainText())
-            item.setPlainText('')
-            item.setRect(rect, repaint=False)
-            item.load_rich_text_html(html)
-            
-    def undo(self):
-        for item, trans_widget, html, rect  in zip(self.items, self.trans_widget_lst, self.old_html_lst, self.old_rect_lst):
-            trans_widget.setPlainText(item.toPlainText())
-            item.setPlainText('')
-            item.setRect(rect, repaint=False)
-            item.load_rich_text_html(html)
+        self._restore(self.after, True)
+
+    def undo(self) -> None:
+        self._restore(self.before, False)
 
 
 class SqueezeCommand(QUndoCommand):
@@ -527,27 +570,6 @@ class SqueezeCommand(QUndoCommand):
             blk.setRect(rect, repaint=True)
             if blk.under_ctrl:
                 self.ctrl.updateBoundingRect()
-
-class ResetAngleCommand(QUndoCommand):
-    def __init__(self, blkitem_lst: List[TextBlkItem]):
-        super(ResetAngleCommand, self).__init__()
-        self.blkitem_lst = blkitem_lst
-        self.angle_lst = []
-        blkitem_lst = []
-        for blk in self.blkitem_lst:
-            rotation = blk.rotation()
-            if rotation != 0:
-                self.angle_lst.append(rotation)
-                blkitem_lst.append(blk)
-        self.blkitem_lst = blkitem_lst
-    
-    def redo(self):
-        for blk in self.blkitem_lst:
-            blk.setAngle(0)
-
-    def undo(self):
-        for blk, angle in zip(self.blkitem_lst, self.angle_lst):
-            blk.setAngle(angle)
 
 class TextItemEditCommand(QUndoCommand):
     def __init__(self, blkitem: TextBlkItem, trans_edit: TransTextEdit, num_steps: int, formatpanel=None):
@@ -900,7 +922,9 @@ class MultiPasteCommand(QUndoCommand):
 
         for blkitem, etran, text in zip(self.blkitems, self.etrans, text_list):
             etran.setPlainTextAndKeepUndoStack(text)
-            blkitem.setPlainTextAndKeepUndoStack(text)
+            cursor = QTextCursor(blkitem.document())
+            cursor.select(QTextCursor.SelectionType.Document)
+            insert_plain_text(cursor, text, vertical=blkitem.fontformat.vertical)
 
     def redo(self):
         if self.op_counter == 0:
