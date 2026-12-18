@@ -456,6 +456,10 @@ class ProgramConfig(Config):
     original_transparency: float = 0.
     open_recent_on_startup: bool = True 
     check_update_on_startup: bool = True
+    # Git checkouts follow this remote branch for updates instead of official releases.
+    update_from_git_branch: bool = True
+    update_git_remote: str = 'origin'
+    update_git_branch: str = 'dev'
     auto_reload_project_folder: bool = True
     spellcheck_enabled: bool = False
     spellcheck_external_dict_path: str = ""
@@ -640,6 +644,28 @@ class ProgramConfig(Config):
                 'Discard invalid window_maximized config: expected a boolean.'
             )
             config_dict.pop('window_maximized')
+
+        if 'update_from_git_branch' in config_dict and not isinstance(
+            config_dict['update_from_git_branch'], bool
+        ):
+            LOGGER.warning(
+                'Discard invalid update_from_git_branch config: expected a boolean.'
+            )
+            config_dict.pop('update_from_git_branch')
+
+        for key in ('update_git_remote', 'update_git_branch'):
+            value = config_dict.get(key)
+            if key in config_dict and (
+                not isinstance(value, str)
+                or not value.strip()
+                or value.strip() != value
+                or any(c.isspace() for c in value)
+                or value.startswith('-')
+            ):
+                LOGGER.warning(
+                    'Discard invalid %s config: expected a git name without spaces.', key
+                )
+                config_dict.pop(key)
 
         if 'remember_image_zoom' in config_dict and not isinstance(
             config_dict['remember_image_zoom'], bool

@@ -884,6 +884,11 @@ class ConfigPanel(OutsideClickFramelessMixin, FramelessWindow):
         self.check_update_on_startup_checker, _ = applicationConfigPanel.addCheckBox(self.tr('Check update on startup'))
         self.check_update_on_startup_checker.stateChanged.connect(self.on_check_update_onstartup_changed)
 
+        self.update_from_git_branch_checker, _ = applicationConfigPanel.addCheckBox(
+            self.tr('Update from my git branch instead of official releases')
+        )
+        self.update_from_git_branch_checker.stateChanged.connect(self.on_update_from_git_branch_changed)
+
         self.auto_reload_folder_checker, _ = applicationConfigPanel.addCheckBox(
             self.tr('Reload the open folder when its images change')
         )
@@ -1531,6 +1536,9 @@ class ConfigPanel(OutsideClickFramelessMixin, FramelessWindow):
     def on_check_update_onstartup_changed(self):
         pcfg.check_update_on_startup = self.check_update_on_startup_checker.isChecked()
 
+    def on_update_from_git_branch_changed(self):
+        pcfg.update_from_git_branch = self.update_from_git_branch_checker.isChecked()
+
     def on_auto_reload_folder_changed(self):
         pcfg.auto_reload_project_folder = self.auto_reload_folder_checker.isChecked()
 
@@ -1882,6 +1890,12 @@ class ConfigPanel(OutsideClickFramelessMixin, FramelessWindow):
         if pcfg.open_recent_on_startup:
             self.open_on_startup_checker.setChecked(True)
         self.check_update_on_startup_checker.setChecked(pcfg.check_update_on_startup)
+        self.update_from_git_branch_checker.setChecked(pcfg.update_from_git_branch)
+        self.update_from_git_branch_checker.setToolTip(
+            self.tr('Follows {branch} of git remote "{remote}": every pushed commit is offered as an update and installed with a fast-forward merge.').format(
+                branch=pcfg.update_git_branch, remote=pcfg.update_git_remote,
+            )
+        )
         self.auto_reload_folder_checker.setChecked(pcfg.auto_reload_project_folder)
         self.remember_window_size_checker.setChecked(
             getattr(pcfg, 'remember_window_size', True)

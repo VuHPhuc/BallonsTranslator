@@ -1,7 +1,9 @@
 import traceback
+from typing import Tuple
 
 from qtpy.QtCore import QThread, Signal
 
+from ballontranslator.utils.config import pcfg
 from ballontranslator.utils.updater import BallonsTranslatorUpdater
 
 
@@ -15,6 +17,7 @@ class UpdateCheckThread(QThread):
         self.release_info = None
         self.current_version = None
         self._show_release_info = False
+        self._git_source = ('', '')
         self._busy = False
         self.finished.connect(self._clearBusy)
 
@@ -28,6 +31,7 @@ class UpdateCheckThread(QThread):
         self.release_info = None
         self.current_version = None
         self._show_release_info = show_release_info
+        self._git_source = self._configuredGitSource()
         self.start()
         return True
 
@@ -38,15 +42,28 @@ class UpdateCheckThread(QThread):
         self.release_info = release_info
         self.current_version = current_version
         self._show_release_info = False
+        self._git_source = self._configuredGitSource()
         self.start()
         return True
+
+    @staticmethod
+    def _configuredGitSource() -> Tuple[str, str]:
+        # Read config on the caller's (main) thread; run() only uses the copy.
+        if not pcfg.update_from_git_branch:
+            return ('', '')
+        return (pcfg.update_git_remote, pcfg.update_git_branch)
 
     def _clearBusy(self) -> None:
         self._busy = False
 
     def run(self) -> None:
         try:
-            updater = BallonsTranslatorUpdater(progress_callback=self.progress_changed.emit)
+            git_remote, git_branch = self._git_source
+            updater = BallonsTranslatorUpdater(
+                progress_callback=self.progress_changed.emit,
+                git_remote=git_remote,
+                git_branch=git_branch,
+            )
             if self.release_info is None:
                 if self._show_release_info:
                     result = updater.preview_cached_release()

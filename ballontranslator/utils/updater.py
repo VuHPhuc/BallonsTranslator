@@ -20,6 +20,9 @@ RELEASE_RESPONSE_CACHE_FILENAME = 'github_release_response.json'
 UPDATE_BRANCH = 'userspace_update'
 SOURCE_UPDATE_DIRS = ('ballontranslator', 'resources', 'config/llm_profile_builtin', 'scripts')
 SOURCE_UPDATE_FILES = ('pyproject.toml', 'requirements.txt', 'launch_win.bat', 'launch.sh')
+GIT_COMMAND_TIMEOUT = 120
+# Commits listed in the update dialog; the merge still applies every commit.
+GIT_UPDATE_NOTES_LIMIT = 50
 
 
 @dataclass
@@ -31,6 +34,9 @@ class ReleaseInfo:
     name: str = ''
     body: str = ''
     published_at: str = ''
+    # Set only for updates from a tracked git branch; apply_update then
+    # fast-forwards to this commit instead of downloading a release zip.
+    git_commit: str = ''
 
 
 @dataclass
@@ -121,6 +127,28 @@ def format_git_update_message(update_branch: str, local_changes_saved: bool, loc
     return '\n'.join(lines)
 
 
+def github_web_url(remote_url: str) -> str:
+    """Return the GitHub web URL of a git remote, or '' for other hosts.
+
+    >>> github_web_url('https://github.com/user/BallonsTranslator.git')
+    'https://github.com/user/BallonsTranslator'
+    >>> github_web_url('git@github.com:user/BallonsTranslator.git')
+    'https://github.com/user/BallonsTranslator'
+    >>> github_web_url('https://gitlab.com/user/repo.git')
+    ''
+    """
+
+    url = remote_url.strip()
+    for prefix in ('https://github.com/', 'http://github.com/', 'git@github.com:', 'ssh://git@github.com/'):
+        if url.startswith(prefix):
+            path = url[len(prefix):]
+            if path.endswith('.git'):
+                path = path[:-len('.git')]
+            path = path.strip('/')
+            return f'https://github.com/{path}' if path else ''
+    return ''
+
+
 def release_info_from_api_payload(payload: dict) -> ReleaseInfo:
     """Build release metadata from the GitHub release API response.
 
@@ -149,11 +177,20 @@ def release_info_from_api_payload(payload: dict) -> ReleaseInfo:
 
 
 class BallonsTranslatorUpdater:
-    """Check GitHub releases and replace the local application source.
+    """Check for updates and install them.
+
+    Without ``git_remote`` this checks the official GitHub releases and
+    replaces the managed source paths with the release zip. With
+    ``git_remote`` and ``git_branch``, a git checkout instead follows that
+    branch: every pushed commit counts as an update, and installing it is a
+    fast-forward merge, so local work is never overwritten. Installs that are
+    not git checkouts, or have no git executable, keep the release flow.
 
     >>> updater = BallonsTranslatorUpdater(program_path='/tmp/app', cache_dir='/tmp/cache')
     >>> updater.program_path.name
     'app'
+    >>> updater.uses_git_branch()
+    False
     """
 
     def __init__(
@@ -161,10 +198,21 @@ class BallonsTranslatorUpdater:
         program_path: str = None,
         cache_dir: str = None,
         progress_callback: Optional[Callable[[dict], None]] = None,
+        git_remote: str = '',
+        git_branch: str = '',
     ) -> None:
         self.program_path = Path(program_path or shared.PROGRAM_PATH).resolve()
         self.cache_dir = Path(cache_dir or shared.cache_dir).resolve()
         self.progress_callback = progress_callback
+        self.git_remote = git_remote
+        self.git_branch = git_branch
+
+    def uses_git_branch(self) -> bool:
+        return (
+            bool(self.git_remote and self.git_branch)
+            and (self.program_path / '.git').exists()
+            and shutil.which('git') is not None
+        )
 
     def check_and_update(self) -> UpdateResult:
         result = self.check_latest_release()
@@ -181,7 +229,97 @@ class BallonsTranslatorUpdater:
         True
         """
 
+        if self.uses_git_branch():
+            return self.check_git_branch()
         return self._result_for_release(self.query_latest_release())
+
+    def check_git_branch(self) -> UpdateResult:
+        """Fetch the tracked branch and report commits the checkout lacks.
+
+        Raises when the checkout has commits the branch does not, because a
+        fast-forward is then impossible and merging needs a person.
+        """
+
+        ref = f'{self.git_remote}/{self.git_branch}'
+        self._notify('query_release', 5, ref)
+        # An explicit refspec updates the remote-tracking ref even when the
+        # remote's configured fetch refspec does not cover this branch.
+        self._git([
+            'fetch', '--quiet', self.git_remote,
+            f'+refs/heads/{self.git_branch}:refs/remotes/{ref}',
+        ])
+        head = self._git(['rev-parse', 'HEAD']).stdout.strip()
+        target = self._git(['rev-parse', f'refs/remotes/{ref}']).stdout.strip()
+        version = get_current_version(str(self.program_path))
+        current_label = f'{version} ({head[:7]})'
+        latest_label = f'{ref} ({target[:7]})'
+        self._notify('compare_versions', 15, f'{current_label} -> {latest_label}')
+
+        behind = int(self._git(['rev-list', '--count', f'HEAD..{target}']).stdout.strip() or 0)
+        ahead = int(self._git(['rev-list', '--count', f'{target}..HEAD']).stdout.strip() or 0)
+        remote_url = self._git(['remote', 'get-url', self.git_remote], check=False).stdout.strip()
+        web_url = github_web_url(remote_url)
+        if behind == 0:
+            return UpdateResult(
+                status='up_to_date',
+                current_version=current_label,
+                latest_version=latest_label,
+                release_url=f'{web_url}/tree/{self.git_branch}' if web_url else '',
+            )
+        if ahead:
+            raise RuntimeError(
+                f'This copy has {ahead} commit(s) that {ref} does not have, '
+                f'and {ref} has {behind} new commit(s). Push or merge them with git, '
+                'then check for updates again.'
+            )
+
+        log = self._git([
+            'log', f'--max-count={GIT_UPDATE_NOTES_LIMIT}',
+            '--format=- %s (%h, %an, %ad)', '--date=short', f'HEAD..{target}',
+        ]).stdout.strip()
+        if behind > GIT_UPDATE_NOTES_LIMIT:
+            log += f'\n- ... {behind - GIT_UPDATE_NOTES_LIMIT} more'
+        published_at = self._git(['log', '-1', '--format=%cI', target]).stdout.strip()
+        release_info = ReleaseInfo(
+            tag_name=target[:7],
+            version=latest_label,
+            html_url=f'{web_url}/compare/{head[:12]}...{target[:12]}' if web_url else '',
+            zip_url='',
+            name=f'{behind} new commit(s) on {ref}',
+            body=log,
+            published_at=published_at,
+            git_commit=target,
+        )
+        LOGGER.info(f'BallonsTranslator update available: {current_label} -> {latest_label}')
+        return UpdateResult(
+            status='available',
+            current_version=current_label,
+            latest_version=latest_label,
+            release_url=release_info.html_url,
+            release_info=release_info,
+        )
+
+    def apply_git_update(self, release_info: ReleaseInfo, current_version: str) -> UpdateResult:
+        """Fast-forward the checkout to the commit found by ``check_git_branch``."""
+
+        self._notify('git_safety', 30, 'Checking local changes')
+        changed = self._git(['status', '--porcelain', '--untracked-files=no']).stdout.strip()
+        if changed:
+            raise RuntimeError(
+                'These files have changes that are not committed:\n'
+                f'{changed}\n'
+                'Commit or discard them with git, then update again.'
+            )
+        self._notify('git_merge', 70, release_info.version)
+        self._git(['merge', '--ff-only', release_info.git_commit])
+        self._notify('done', 100, release_info.version)
+        return UpdateResult(
+            status='updated',
+            current_version=current_version,
+            latest_version=release_info.version,
+            release_url=release_info.html_url,
+            release_info=release_info,
+        )
 
     def preview_cached_release(self) -> UpdateResult:
         """Return cached release information without contacting GitHub.
@@ -218,6 +356,8 @@ class BallonsTranslatorUpdater:
 
     def apply_update(self, release_info: ReleaseInfo, current_version: str = None) -> UpdateResult:
         current_version = current_version or get_current_version(str(self.program_path))
+        if release_info.git_commit:
+            return self.apply_git_update(release_info, current_version)
         self.backup_source()
         zip_path = self.download_source_zip(release_info)
         self.prepare_git_worktree(release_info.version)
@@ -427,14 +567,25 @@ class BallonsTranslatorUpdater:
         elif event == 'file_done':
             self._notify('download_done', 60, os.path.basename(payload.get('path', '')))
 
-    def _git(self, args, check: bool = True):
-        result = subprocess.run(
-            ['git', *args],
-            cwd=str(self.program_path),
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
+    def _git(self, args, check: bool = True) -> subprocess.CompletedProcess:
+        # Runs on the update worker thread: never wait on a credential prompt
+        # nobody can see, and never let a stalled fetch hold the thread.
+        env = dict(os.environ, GIT_TERMINAL_PROMPT='0')
+        try:
+            result = subprocess.run(
+                ['git', *args],
+                cwd=str(self.program_path),
+                text=True,
+                encoding='utf8',
+                errors='replace',
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                stdin=subprocess.DEVNULL,
+                env=env,
+                timeout=GIT_COMMAND_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired as e:
+            raise RuntimeError(f'git {" ".join(args)} took longer than {GIT_COMMAND_TIMEOUT} seconds.') from e
         if check and result.returncode != 0:
             raise RuntimeError(f'git {" ".join(args)} failed: {result.stderr.strip()}')
         return result

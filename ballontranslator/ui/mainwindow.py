@@ -710,6 +710,7 @@ class MainWindow(mainwindow_cls):
             'download_progress': self.tr('Downloading update: '),
             'download_done': self.tr('Downloading update: '),
             'git_safety': self.tr('Saving local changes: '),
+            'git_merge': self.tr('Installing update: '),
             'extract_source': self.tr('Installing update: '),
             'replace_source': self.tr('Installing update: '),
             'done': self.tr('Installing update: '),
