@@ -11,6 +11,12 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+if os.name == 'nt':
+    # Offscreen Qt on Windows loads no fonts by default; text-fit tests need
+    # real metrics for families such as Arial.
+    os.environ.setdefault(
+        'QT_QPA_FONTDIR', os.path.join(os.environ.get('WINDIR', r'C:\Windows'), 'Fonts')
+    )
 
 from PIL import Image
 from qtpy.QtCore import QCoreApplication, QEvent, QMimeData, QPoint, QPointF, QRectF, Qt, QTimer

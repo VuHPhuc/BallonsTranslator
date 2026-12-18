@@ -1933,6 +1933,9 @@ class RunPipelineDialogTests(unittest.TestCase):
             get_blklist_byidx=lambda _: blocks,
             set_current_img_byidx=lambda _: None,
             save=lambda: None,
+            # The handler checks the translation bit before fitting text.
+            idx2pagename=lambda _: '001.png',
+            get_page_progress=lambda *_: True,
         )
         owner = SimpleNamespace(
             imgtrans_proj=project,
