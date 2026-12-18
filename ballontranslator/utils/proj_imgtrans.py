@@ -30,6 +30,7 @@ from .rgba import premultiply_rgba_in_place
 from .text_alpha_mask import AlphaBrushStroke, TextAlphaMask
 from .bubble_shape import BubbleShape
 from .config import pcfg, RunStatus
+from .project_file import find_project_file, project_name
 from . import shared
 
 class ProjectDirNotExistException(Exception):
@@ -185,15 +186,13 @@ class ProjImgTrans:
         return -1
 
     def proj_name(self) -> str:
-        return self.type+'_'+osp.basename(self.directory)
+        return project_name(self.directory, self.type)
 
     def load(self, directory: str, json_path: str = None) -> bool:
         self._raster_asset_cache.clear()
         self.directory = directory
         if json_path is None:
-            self.proj_path = osp.join(
-                self.directory, self.proj_name() + '.json'
-            )
+            self.proj_path = find_project_file(self.directory, self.type)
         else:
             self.proj_path = json_path
         new_proj = False

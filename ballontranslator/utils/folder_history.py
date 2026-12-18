@@ -11,12 +11,9 @@ from typing import Dict, List, NamedTuple, Optional, Tuple
 from ballontranslator.utils import shared
 from ballontranslator.utils.config import RunStatus
 from ballontranslator.utils.logger import logger as LOGGER
+from ballontranslator.utils.project_file import find_project_file
 
 SUPPORTED_IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff'}
-
-# Must match ProjImgTrans.proj_name(); importing proj_imgtrans here would pull
-# OpenCV/docx into the launcher just to build a file name.
-PROJECT_FILE_PREFIX = 'imgtrans_'
 
 
 class TranslationProgress(NamedTuple):
@@ -67,7 +64,7 @@ def read_translation_progress(folder_path: str) -> Optional[TranslationProgress]
     >>> read_translation_progress('/non_existent_path_xyz') is None
     True
     """
-    proj_path = osp.join(folder_path, PROJECT_FILE_PREFIX + osp.basename(osp.normpath(folder_path)) + '.json')
+    proj_path = find_project_file(folder_path)
     try:
         stat = os.stat(proj_path)
     except OSError:
