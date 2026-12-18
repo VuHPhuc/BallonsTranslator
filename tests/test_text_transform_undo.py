@@ -960,6 +960,10 @@ class TextTransformPanelTest(TextTransformTestBase):
         self.app.processEvents()
         constrained_height = host.height()
         self.addCleanup(host.deleteLater)
+        # processEvents() never runs deferred deletes, so hide the window
+        # now; a visible leftover would take later tests' synthetic mouse
+        # moves at the same screen position.
+        self.addCleanup(host.hide)
 
         self._set_stack(
             panel,

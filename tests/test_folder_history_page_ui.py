@@ -359,7 +359,11 @@ class TestFolderLauncherDialogUI(unittest.TestCase):
             temp_history = mock.patch.object(FolderHistoryManager, '_instance', history)
             # No startup network update check from a test window.
             no_update_check = mock.patch.object(pcfg, 'check_update_on_startup', False)
-            for patcher in (temp_config, temp_history, no_update_check):
+            # The window publishes its canvas and text manager as module
+            # globals; later tests must not reach them once it is deleted.
+            from ballontranslator.ui import shared_widget as SW
+            shared_widgets = mock.patch.multiple(SW, canvas=SW.canvas, st_manager=SW.st_manager)
+            for patcher in (temp_config, temp_history, no_update_check, shared_widgets):
                 patcher.start()
                 self.addCleanup(patcher.stop)
             win = MainWindow(self.app, pcfg, open_dir='')
