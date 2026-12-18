@@ -1344,8 +1344,12 @@ class MainWindow(mainwindow_cls):
 
         if chosen:
             current_dir = getattr(self.imgtrans_proj, 'directory', None)
-            if not current_dir or osp.normpath(chosen) != osp.normpath(current_dir):
-                self.OpenProj(chosen)
+            if current_dir and osp.normpath(chosen) == osp.normpath(current_dir):
+                # Choosing the open folder reloads it so images added or
+                # removed outside the app show up. Loading rereads the
+                # project file, so pending edits are saved first.
+                self.conditional_save()
+            self.OpenProj(chosen)
 
     def on_page_search(self) -> None:
         if self.canvas.gv.isVisible():

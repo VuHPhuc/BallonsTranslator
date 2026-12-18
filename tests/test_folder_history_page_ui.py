@@ -390,6 +390,24 @@ class TestFolderLauncherDialogUI(unittest.TestCase):
                 win.pageList.setCurrentRow(1)
                 self.assertEqual(win.imgtrans_proj.current_img, '002.png')
                 self.assertIsNotNone(win.imgtrans_proj.img_array)
+
+                # Choosing the open folder again in the library reloads it,
+                # so pages deleted or added outside the app are picked up.
+                os.remove(osp.join(proj_dir, '001.png'))
+                imwrite(osp.join(proj_dir, '003.png'), np.full((32, 24, 3), 255, np.uint8))
+                launcher = mock.MagicMock()
+                launcher.exec_.return_value = QDialog.DialogCode.Accepted
+                launcher.selected_folder = proj_dir
+                with mock.patch(
+                    'ballontranslator.ui.folder_launcher_dialog.FolderLauncherDialog',
+                    return_value=launcher,
+                ):
+                    win.showFolderHistoryDialog()
+                self.assertEqual(list(win.imgtrans_proj.pages), ['002.png', '003.png'])
+                self.assertEqual(
+                    [win.pageList.item(row).text() for row in range(win.pageList.count())],
+                    ['002.png', '003.png'],
+                )
             finally:
                 win.close()
                 win.deleteLater()
