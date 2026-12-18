@@ -243,7 +243,8 @@ class TestFolderLauncherDialogUI(unittest.TestCase):
     def test_mainwindow_has_clean_workspace(self):
         # MainWindow registers its view widgets globally, so a process can
         # build it only once; the folder-opening checks share this window and
-        # close it while the temporary project still exists.
+        # close it while the temporary project still exists. Closing saves the
+        # config, so config and history are redirected to the temp folder.
         import tempfile
         from unittest import mock
         import numpy as np
@@ -257,6 +258,12 @@ class TestFolderLauncherDialogUI(unittest.TestCase):
             for name in ('001.png', '002.png'):
                 imwrite(osp.join(proj_dir, name), np.full((32, 24, 3), 255, np.uint8))
             history = FolderHistoryManager(file_path=osp.join(tmp, 'history.json'))
+            temp_config = mock.patch.object(shared, 'CONFIG_PATH', osp.join(tmp, 'config.json'))
+            temp_history = mock.patch.object(FolderHistoryManager, '_instance', history)
+            temp_config.start()
+            temp_history.start()
+            self.addCleanup(temp_history.stop)
+            self.addCleanup(temp_config.stop)
             win = MainWindow(self.app, pcfg, open_dir='')
             try:
                 # Main window central widget is comicTransSplitter
@@ -265,8 +272,7 @@ class TestFolderLauncherDialogUI(unittest.TestCase):
                 self.assertTrue(callable(win.showFolderHistoryDialog))
 
                 # Opening a folder decodes its first page exactly once.
-                with mock.patch.object(FolderHistoryManager, '_instance', history), \
-                     mock.patch.object(proj_imgtrans, 'imread', wraps=proj_imgtrans.imread) as imread_spy:
+                with mock.patch.object(proj_imgtrans, 'imread', wraps=proj_imgtrans.imread) as imread_spy:
                     win.OpenProj(proj_dir)
                 first_page = osp.normpath(osp.join(proj_dir, '001.png'))
                 page_reads = [
@@ -285,6 +291,7 @@ class TestFolderLauncherDialogUI(unittest.TestCase):
             finally:
                 win.close()
                 win.deleteLater()
+            self.assertTrue(osp.exists(osp.join(tmp, 'config.json')))
 
     def test_launch_exits_when_folder_dialog_rejected(self):
         from unittest import mock
