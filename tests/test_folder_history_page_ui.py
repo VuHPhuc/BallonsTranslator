@@ -62,8 +62,12 @@ class TestFolderLauncherDialogUI(unittest.TestCase):
             self.assertFalse(dialog._can_drag_title(dialog.search_input))
 
             # Test FolderCardItemWidget click
+            import tempfile
+            temp_dir = tempfile.TemporaryDirectory()
+            self.addCleanup(temp_dir.cleanup)
+            existing_path = temp_dir.name.replace('\\', '/')
             item = FolderHistoryItem(
-                path='D:/test_path',
+                path=existing_path,
                 name='test_path',
                 last_opened=100.0,
                 starred=False,
@@ -97,7 +101,17 @@ class TestFolderLauncherDialogUI(unittest.TestCase):
             )
             card.mouseReleaseEvent(release_evt)
 
-            self.assertEqual(clicked_paths, ['D:/test_path'])
+            self.assertEqual(clicked_paths, [existing_path])
+
+            # Clicking a folder that no longer exists asks where it went.
+            missing = FolderCardItemWidget(FolderHistoryItem(path='D:/no/such/chapter', name='chapter'))
+            opened, relocating = [], []
+            missing.folder_clicked.connect(opened.append)
+            missing.relocate_requested.connect(relocating.append)
+            missing.mousePressEvent(press_evt)
+            missing.mouseReleaseEvent(release_evt)
+            self.assertEqual((opened, relocating), ([], ['D:/no/such/chapter']))
+            missing.deleteLater()
             card.deleteLater()
         finally:
             dialog.close()
@@ -138,6 +152,81 @@ class TestFolderLauncherDialogUI(unittest.TestCase):
             finally:
                 translated.deleteLater()
                 never_opened.deleteLater()
+
+    def test_row_context_menu_actions(self):
+        import tempfile
+        from unittest.mock import patch
+        from qtpy.QtCore import QPoint
+        from qtpy.QtGui import QContextMenuEvent
+        from qtpy.QtWidgets import QMenu
+        from ballontranslator.ui.folder_launcher_dialog import FolderLauncherDialog
+
+        class ScriptedMenu(QMenu):
+            """Returns the action named by ``pick`` instead of blocking."""
+            pick = ''
+            shown = {}
+
+            def exec(self, *args):
+                ScriptedMenu.shown = {
+                    a.text(): (a.isEnabled(), a.isVisible())
+                    for a in self.actions() if not a.isSeparator()
+                }
+                return next((a for a in self.actions() if a.text() == self.pick), None)
+
+        def open_menu(dialog, path, pick):
+            card = next(c for c in dialog._cards if c.item.path == path)
+            ScriptedMenu.pick = pick
+            event = QContextMenuEvent(QContextMenuEvent.Reason.Mouse, QPoint(20, 20), QPoint(20, 20))
+            card.contextMenuEvent(event)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            here = osp.join(temp_dir, 'here').replace('\\', '/')
+            moved_to = osp.join(temp_dir, 'moved').replace('\\', '/')
+            gone = osp.join(temp_dir, 'gone').replace('\\', '/')
+            os.makedirs(here)
+            os.makedirs(moved_to)
+            manager = FolderHistoryManager(file_path=osp.join(temp_dir, 'history.json'))
+            manager.add_or_update(here)
+            manager.add_or_update(gone, starred=True)
+
+            with patch.object(FolderHistoryManager, '_instance', manager), \
+                    patch('ballontranslator.ui.folder_launcher_dialog.QMenu', ScriptedMenu):
+                dialog = FolderLauncherDialog()
+                try:
+                    here = manager.get_items(query='here')[0].path
+                    gone = manager.get_items(query='gone')[0].path
+
+                    open_menu(dialog, here, 'Sao chép đường dẫn')
+                    self.assertEqual(QApplication.clipboard().text(), osp.normpath(here))
+                    self.assertFalse(ScriptedMenu.shown['Tìm lại thư mục…'][1])
+
+                    opened = []
+                    dialog.on_select_folder = opened.append
+                    dialog.refresh_list()
+                    open_menu(dialog, here, 'Mở chapter')
+                    self.assertEqual(opened, [here])
+
+                    open_menu(dialog, here, 'Gắn sao')
+                    self.assertTrue(manager.get_items(query='here')[0].starred)
+
+                    # A missing folder cannot be opened but can be re-linked.
+                    with patch(
+                        'ballontranslator.ui.folder_launcher_dialog.QFileDialog.getExistingDirectory',
+                        return_value=moved_to,
+                    ):
+                        open_menu(dialog, gone, 'Tìm lại thư mục…')
+                    self.assertFalse(ScriptedMenu.shown['Mở chapter'][0])
+                    self.assertTrue(ScriptedMenu.shown['Tìm lại thư mục…'][1])
+                    names = {item.name: item.starred for item in manager.get_items()}
+                    self.assertEqual(names, {'here': True, 'moved': True})
+                    self.assertTrue(any(c.item.name == 'moved' for c in dialog._cards))
+
+                    open_menu(dialog, manager.get_items(query='moved')[0].path, 'Xóa khỏi lịch sử')
+                    self.assertEqual([i.name for i in manager.get_items()], ['here'])
+                finally:
+                    dialog.close()
+                    dialog.deleteLater()
+                    QApplication.processEvents()
 
     def test_launcher_dialog_reject_on_close(self):
         from ballontranslator.ui.folder_launcher_dialog import FolderLauncherDialog

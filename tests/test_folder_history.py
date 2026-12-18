@@ -146,10 +146,37 @@ class TestFolderHistoryManager(unittest.TestCase):
         search_names = {item.name for item in search_items}
         self.assertEqual(search_names, {'Naruto_01', 'Naruto_02'})
 
+    def test_relocate_keeps_star_and_time(self):
+        old = osp.join(self.temp_dir.name, 'old_place', 'ch1')
+        new = osp.join(self.temp_dir.name, 'new_place', 'chapter 1')
+        os.makedirs(new)
+        imwrite(osp.join(new, '001.png'), np.full((4, 4, 3), 255, np.uint8))
+        self.manager.add_or_update(old, starred=True)
+        opened = self.manager.get_items()[0].last_opened
 
-if __name__ == '__main__':
-    unittest.main()
+        item = self.manager.relocate(old, new)
 
+        self.assertEqual(item.name, 'chapter 1')
+        self.assertTrue(item.starred)
+        self.assertEqual(item.last_opened, opened)
+        self.assertEqual(item.page_count, 1)
+        reloaded = FolderHistoryManager(file_path=self.history_file).get_items()
+        self.assertEqual([i.name for i in reloaded], ['chapter 1'])
+        self.assertIsNone(self.manager.relocate(old, new))
+
+    def test_relocate_onto_existing_entry_merges(self):
+        old = osp.join(self.temp_dir.name, 'gone')
+        new = osp.join(self.temp_dir.name, 'here')
+        os.makedirs(new)
+        self.manager.add_or_update(old, starred=True)
+        self.manager.add_or_update(new, starred=False)
+
+        self.manager.relocate(old, new)
+
+        items = self.manager.get_items()
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].name, 'here')
+        self.assertTrue(items[0].starred)
 
 class TestTranslationProgress(unittest.TestCase):
 
@@ -212,3 +239,7 @@ class TestTranslationProgress(unittest.TestCase):
             self.assertIsNone(read_translation_progress(self.folder))
         with open(proj_path, 'r', encoding='utf-8') as f:
             self.assertEqual(f.read(), '{not json')
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -326,6 +326,34 @@ class FolderHistoryManager:
             return True
         return False
 
+    def relocate(self, old_path: str, new_path: str) -> Optional[FolderHistoryItem]:
+        """Point an entry at the folder's new location, keeping its star and
+        last-opened time. If the new location already has its own entry, the
+        two merge into one (starred if either was, the more recent time kept).
+
+        Returns the updated entry, or None when ``old_path`` is not in history.
+        """
+        old_norm = self._normalize_path(old_path)
+        new_norm = self._normalize_path(new_path)
+        item = self._items.get(old_norm)
+        if item is None or not new_norm:
+            return None
+        if new_norm == old_norm:
+            return item
+
+        del self._items[old_norm]
+        existing = self._items.pop(new_norm, None)
+        if existing is not None:
+            item.starred = item.starred or existing.starred
+            item.last_opened = max(item.last_opened, existing.last_opened)
+        item.path = new_norm
+        item.name = osp.basename(new_norm) or new_norm
+        item.page_count = count_folder_images(new_norm)
+        item.cover_image = get_folder_first_image(new_norm)
+        self._items[new_norm] = item
+        self.save()
+        return item
+
     def clear_history(self) -> int:
         """Clear all non-starred folders from history, preserving ALL starred items.
 

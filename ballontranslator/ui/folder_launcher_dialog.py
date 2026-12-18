@@ -4,6 +4,7 @@ import datetime
 import math
 import os
 import os.path as osp
+import sys
 import time
 from typing import Dict, List, Optional
 
@@ -17,9 +18,12 @@ from qtpy.QtCore import (
     QSize,
     Qt,
     Signal,
+    QUrl,
 )
 from qtpy.QtGui import (
     QColor,
+    QContextMenuEvent,
+    QDesktopServices,
     QImageReader,
     QMovie,
     QMouseEvent,
@@ -38,6 +42,7 @@ from qtpy.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -362,11 +367,13 @@ class TranslationProgressIndicator(QWidget):
 
 class FolderCardItemWidget(QFrame):
     """One history row: cover, name, page count/time/path, translation
-    progress, star and remove."""
+    progress, star and remove, plus a right-click menu with the same actions
+    and a way to re-link a moved folder."""
 
     folder_clicked = Signal(str)
     star_toggled = Signal(str, bool)
     item_deleted = Signal(str)
+    relocate_requested = Signal(str)
 
     def __init__(self, item: FolderHistoryItem, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -515,14 +522,74 @@ class FolderCardItemWidget(QFrame):
         if event.button() == Qt.MouseButton.LeftButton and bool(self.property('pressed')):
             self._set_style_state('pressed', False)
             if not self._hit_action_button(event.pos()) and self.rect().contains(event.pos()):
-                self.folder_clicked.emit(self.item.path)
+                self.activate()
                 event.accept()
                 return
         super().mouseReleaseEvent(event)
 
+    def activate(self) -> None:
+        """Open the chapter, or ask where it went if the folder is missing."""
+        if self.item.exists:
+            self.folder_clicked.emit(self.item.path)
+        else:
+            self.relocate_requested.emit(self.item.path)
+
     def leaveEvent(self, event: QEvent) -> None:
         self._set_style_state('pressed', False)
         super().leaveEvent(event)
+
+    def contextMenuEvent(self, event: QContextMenuEvent) -> None:
+        self._set_style_state('pressed', False)
+        exists = self.item.exists
+        # Parented to the row so the launcher's scoped stylesheet reaches it;
+        # an open popup also stops the launcher's outside-click dismissal.
+        menu = QMenu(self)
+        menu.setObjectName('LauncherRowMenu')
+        # Transparent popup corners let the stylesheet's rounded border show.
+        # At startup the main window's shared menu filter is not installed
+        # yet, so the launcher cannot rely on it for this.
+        menu.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        menu.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
+        menu.setWindowFlag(Qt.WindowType.NoDropShadowWindowHint, True)
+        try:
+            open_action = menu.addAction(self.tr('Mở chapter'))
+            open_action.setEnabled(exists)
+            reveal_action = menu.addAction(
+                self.tr('Mở trong Explorer') if sys.platform == 'win32'
+                else self.tr('Mở trong trình quản lý tệp')
+            )
+            reveal_action.setEnabled(exists)
+            copy_action = menu.addAction(self.tr('Sao chép đường dẫn'))
+            relocate_action = menu.addAction(self.tr('Tìm lại thư mục…'))
+            relocate_action.setVisible(not exists)
+            menu.addSeparator()
+            star_action = menu.addAction(
+                self.tr('Bỏ gắn sao') if self.item.starred else self.tr('Gắn sao')
+            )
+            delete_action = menu.addAction(self.tr('Xóa khỏi lịch sử'))
+
+            chosen = menu.exec(event.globalPos())
+        finally:
+            menu.deleteLater()
+
+        # Emitting may rebuild the list; rows are removed with deleteLater, so
+        # this row stays valid until the handler returns.
+        if chosen is None:
+            return
+        if chosen is open_action:
+            self.folder_clicked.emit(self.item.path)
+        elif chosen is reveal_action:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(self.item.path))
+        elif chosen is copy_action:
+            QApplication.clipboard().setText(osp.normpath(self.item.path))
+        elif chosen is relocate_action:
+            self.relocate_requested.emit(self.item.path)
+        elif chosen is star_action:
+            starred = not self.item.starred
+            self.star_btn.setChecked(starred)
+            self._on_star_toggled(starred)
+        elif chosen is delete_action:
+            self._on_delete_clicked()
 
     def _on_star_toggled(self, starred: bool) -> None:
         self.item.starred = starred
@@ -805,6 +872,26 @@ class FolderLauncherDialog(OutsideClickFramelessMixin, QDialog):
             color: {c['danger']};
             background-color: {c['hover']};
         }}
+        QMenu#LauncherRowMenu {{
+            background-color: {c['bg']};
+            color: {c['text']};
+            border: 1px solid {c['border']};
+            border-radius: 8px;
+            padding: 4px;
+            font-size: 12px;
+        }}
+        QMenu#LauncherRowMenu[windowsBorderOverlay="true"] {{ border: none; }}
+        QMenu#LauncherRowMenu::item {{
+            padding: 6px 16px 6px 12px;
+            border-radius: 6px;
+        }}
+        QMenu#LauncherRowMenu::item:selected {{ background-color: {c['hover']}; }}
+        QMenu#LauncherRowMenu::item:disabled {{ color: {c['faint']}; }}
+        QMenu#LauncherRowMenu::separator {{
+            height: 1px;
+            background-color: {c['border']};
+            margin: 4px 6px;
+        }}
         #LauncherSearchInput {{
             background-color: {c['bg']};
             color: {c['text']};
@@ -930,6 +1017,7 @@ class FolderLauncherDialog(OutsideClickFramelessMixin, QDialog):
             card.folder_clicked.connect(self.on_select_folder)
             card.star_toggled.connect(self._on_star_toggled)
             card.item_deleted.connect(self._on_item_deleted)
+            card.relocate_requested.connect(self._on_relocate_requested)
             self.cards_layout.insertWidget(index, card)
             self._cards.append(card)
             index += 1
@@ -971,7 +1059,7 @@ class FolderLauncherDialog(OutsideClickFramelessMixin, QDialog):
     def _open_first_visible(self) -> None:
         for card in self._cards:
             if not card.isHidden():
-                self.on_select_folder(card.item.path)
+                card.activate()
                 return
 
     # ----------------------------------------------------------------- window
@@ -1040,6 +1128,21 @@ class FolderLauncherDialog(OutsideClickFramelessMixin, QDialog):
     def _on_item_deleted(self, folder_path: str) -> None:
         self.manager.remove(folder_path)
         self.refresh_list()
+
+    def _on_relocate_requested(self, folder_path: str) -> None:
+        # Start from the nearest folder that still exists, usually the series
+        # folder the chapter was moved out of or renamed inside.
+        start_dir = osp.dirname(folder_path)
+        while start_dir and not osp.isdir(start_dir) and osp.dirname(start_dir) != start_dir:
+            start_dir = osp.dirname(start_dir)
+        new_path = QFileDialog.getExistingDirectory(
+            self,
+            self.tr('Tìm lại thư mục: {0}').format(osp.basename(folder_path)),
+            start_dir if osp.isdir(start_dir) else '',
+        )
+        if new_path and osp.isdir(new_path):
+            self.manager.relocate(folder_path, new_path)
+            self.refresh_list()
 
     def on_clear_history(self) -> None:
         self.manager.clear_history()
