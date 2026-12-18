@@ -173,6 +173,27 @@ def setup_locks():
     RUNTIME_LOCKS['model_loading'] = QMutex()
 
 
+def preload_main_window_module(logger=None) -> None:
+    """Import the main window module on a worker thread while the launcher is open.
+
+    Importing ``ui.mainwindow`` pulls in several hundred modules (~0.7 s) and
+    used to start only after a folder was picked. The import creates no Qt
+    objects at module level, so it can run off the GUI thread; the main thread's
+    later import simply waits on Python's import lock if it is still running.
+    A failed import is left for the main thread to repeat and report.
+    """
+    import threading
+
+    def _import() -> None:
+        try:
+            import ballontranslator.ui.mainwindow  # noqa: F401
+        except Exception:
+            if logger is not None:
+                logger.debug('Background main window import failed', exc_info=True)
+
+    threading.Thread(target=_import, name='preload-mainwindow', daemon=True).start()
+
+
 def ensure_resource_theme_files(program_path: str = None, logger=None) -> list:
     """Copy moved stylesheet/theme files from the old config location if needed.
 
@@ -435,6 +456,7 @@ def main():
         launcher = FolderLauncherDialog()
         launcher.setWindowIcon(QIcon(shared.ICON_PATH))
         accepted = getattr(getattr(QDialog, 'DialogCode', QDialog), 'Accepted')
+        preload_main_window_module(LOGGER)
         res = launcher.exec_()
         if res != accepted or not launcher.selected_folder:
             launcher.close()
@@ -443,9 +465,18 @@ def main():
         chosen_folder = launcher.selected_folder
         launcher.deleteLater()
 
-    from ballontranslator.ui.mainwindow import MainWindow
+    # Building the main window and loading the folder takes a moment after the
+    # launcher closes; show a busy cursor so the click is visibly acknowledged.
+    busy_cursor = not args.headless
+    if busy_cursor:
+        QApplication.setOverrideCursor(getattr(Qt, 'CursorShape', Qt).WaitCursor)
+    try:
+        from ballontranslator.ui.mainwindow import MainWindow
+        ballontrans = MainWindow(app, config, open_dir=chosen_folder, **vars(args))
+    finally:
+        if busy_cursor:
+            QApplication.restoreOverrideCursor()
     from ballontranslator.utils.message import create_info_dialog
-    ballontrans = MainWindow(app, config, open_dir=chosen_folder, **vars(args))
     delete_on_close = getattr(Qt, 'WidgetAttribute', Qt).WA_DeleteOnClose
     # Destroy the Qt window tree before SIP performs interpreter-exit cleanup.
     ballontrans.setAttribute(delete_on_close, True)

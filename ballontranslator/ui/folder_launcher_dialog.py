@@ -22,6 +22,7 @@ from qtpy.QtGui import (
     QBrush,
     QColor,
     QFont,
+    QImageReader,
     QLinearGradient,
     QMovie,
     QMouseEvent,
@@ -58,6 +59,65 @@ from ballontranslator.utils.folder_history import (
     FolderHistoryItem,
     FolderHistoryManager,
 )
+from ballontranslator.utils.version import APP_VERSION
+
+COVER_SIZE = 56
+COVER_RADIUS = 10
+
+# Rounded cover thumbnails keyed by (path, mtime). The launcher is rebuilt on
+# every open (startup and Ctrl+O), so reusing decoded covers avoids re-reading
+# full-size manga pages; a changed mtime naturally invalidates an entry.
+_COVER_CACHE: dict = {}
+
+
+def load_cover_pixmap(image_path: Optional[str]) -> Optional[QPixmap]:
+    """Decode a small rounded cover thumbnail, or return None when unavailable.
+
+    The reader decodes straight to thumbnail size instead of loading the full
+    page into a QPixmap first, which is what made long histories slow to show.
+
+    >>> load_cover_pixmap(None) is None
+    True
+    """
+    if not image_path:
+        return None
+    try:
+        key = (image_path, os.stat(image_path).st_mtime_ns)
+    except OSError:
+        return None
+    cached = _COVER_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    reader = QImageReader(image_path)
+    reader.setAutoTransform(True)
+    src_size = reader.size()
+    if src_size.isValid() and src_size.width() > 0 and src_size.height() > 0:
+        # Fill the square (aspect-expanding) so the centre crop has no gaps.
+        scale = COVER_SIZE / min(src_size.width(), src_size.height())
+        reader.setScaledSize(QSize(
+            max(COVER_SIZE, round(src_size.width() * scale)),
+            max(COVER_SIZE, round(src_size.height() * scale)),
+        ))
+    image = reader.read()
+    if image.isNull():
+        return None
+
+    scaled = QPixmap.fromImage(image)
+    rounded = QPixmap(COVER_SIZE, COVER_SIZE)
+    rounded.fill(QColor(0, 0, 0, 0))
+    painter = QPainter(rounded)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    clip = QPainterPath()
+    clip.addRoundedRect(QRectF(0, 0, COVER_SIZE, COVER_SIZE), COVER_RADIUS, COVER_RADIUS)
+    painter.setClipPath(clip)
+    sx = max(0, (scaled.width() - COVER_SIZE) // 2)
+    sy = max(0, (scaled.height() - COVER_SIZE) // 2)
+    painter.drawPixmap(0, 0, scaled, sx, sy, COVER_SIZE, COVER_SIZE)
+    painter.end()
+    _COVER_CACHE[key] = rounded
+    return rounded
 
 
 def format_relative_time(timestamp: float) -> str:
@@ -292,7 +352,7 @@ class FolderCardItemWidget(QFrame):
         self.setObjectName('FolderCardItemWidget')
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.setFixedHeight(78)
+        self.setFixedHeight(88)
 
         card_layout = QHBoxLayout(self)
         card_layout.setContentsMargins(14, 10, 14, 10)
@@ -302,7 +362,7 @@ class FolderCardItemWidget(QFrame):
 
         # Left: Cover thumbnail or stylized icon
         self.cover_label = QLabel(self)
-        self.cover_label.setFixedSize(56, 56)
+        self.cover_label.setFixedSize(COVER_SIZE, COVER_SIZE)
         self.cover_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.cover_label.setObjectName('FolderCoverLabel')
         self.cover_label.setAttribute(wa_transparent, True)
@@ -320,6 +380,8 @@ class FolderCardItemWidget(QFrame):
 
         self.title_lbl = QLabel(item.name, self)
         self.title_lbl.setObjectName('CardFolderTitle')
+        # Keep the missing tag right after the title, but let a long name shrink.
+        self.title_lbl.setMinimumWidth(1)
         self.title_lbl.setAttribute(wa_transparent, True)
         f_title = self.title_lbl.font()
         f_title.setPointSize(11)
@@ -327,7 +389,10 @@ class FolderCardItemWidget(QFrame):
         self.title_lbl.setFont(f_title)
         title_row.addWidget(self.title_lbl)
 
-        if not item.exists:
+        missing = not item.exists
+        self.setProperty('missing', missing)
+        self.setProperty('starred', item.starred)
+        if missing:
             self.missing_tag = QLabel(self.tr('⚠️ KHÔNG TÌM THẤY'), self)
             self.missing_tag.setObjectName('CardMissingTag')
             self.missing_tag.setAttribute(wa_transparent, True)
@@ -341,6 +406,7 @@ class FolderCardItemWidget(QFrame):
         self.path_lbl.setObjectName('CardFolderPath')
         self.path_lbl.setAttribute(wa_transparent, True)
         self.path_lbl.setToolTip(item.path)
+        self.path_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         f_path = self.path_lbl.font()
         f_path.setPointSize(9)
         self.path_lbl.setFont(f_path)
@@ -381,161 +447,97 @@ class FolderCardItemWidget(QFrame):
         self.path_lbl.setContentsMargins(0, 1, 0, 1)
         self.time_lbl.setContentsMargins(0, 1, 0, 1)
 
-        self._apply_style(hover=False)
-
     def _load_cover(self) -> None:
-        pixmap = None
-        if self.item.cover_image and osp.exists(self.item.cover_image):
-            try:
-                raw_pm = QPixmap(self.item.cover_image)
-                if not raw_pm.isNull():
-                    pixmap = raw_pm.scaled(
-                        56,
-                        56,
-                        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                        Qt.TransformationMode.SmoothTransformation,
-                    )
-            except Exception:
-                pass
+        pixmap = load_cover_pixmap(self.item.cover_image)
+        if pixmap is not None:
+            self.cover_label.setPixmap(pixmap)
+            return
 
-        if pixmap and not pixmap.isNull():
-            rounded = QPixmap(56, 56)
-            rounded.fill(QColor(0, 0, 0, 0))
-            painter = QPainter(rounded)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            path = QPainterPath()
-            path.addRoundedRect(0, 0, 56, 56, 10, 10)
-            painter.setClipPath(path)
-            sx = max(0, (pixmap.width() - 56) // 2)
-            sy = max(0, (pixmap.height() - 56) // 2)
-            painter.drawPixmap(0, 0, pixmap, sx, sy, 56, 56)
-            painter.end()
-            self.cover_label.setPixmap(rounded)
+        # Vector placeholder for folders without a readable first page.
+        placeholder = QPixmap(COVER_SIZE, COVER_SIZE)
+        placeholder.fill(QColor(0, 0, 0, 0))
+        painter = QPainter(placeholder)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        grad = QLinearGradient(0, 0, COVER_SIZE, COVER_SIZE)
+        if pcfg.darkmode:
+            grad.setColorAt(0.0, QColor('#1E293B'))
+            grad.setColorAt(1.0, QColor('#0F172A'))
+            icon_color = QColor('#64748B')
         else:
-            # Render a stylish vector placeholder
-            placeholder = QPixmap(56, 56)
-            placeholder.fill(QColor(0, 0, 0, 0))
-            painter = QPainter(placeholder)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            grad = QLinearGradient(0, 0, 56, 56)
-            if pcfg.darkmode:
-                grad.setColorAt(0.0, QColor('#1E293B'))
-                grad.setColorAt(1.0, QColor('#0F172A'))
-                icon_color = QColor('#64748B')
-            else:
-                grad.setColorAt(0.0, QColor('#EFF6FF'))
-                grad.setColorAt(1.0, QColor('#DBEAFE'))
-                icon_color = QColor('#3B82F6')
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QBrush(grad))
-            painter.drawRoundedRect(0, 0, 56, 56, 10, 10)
+            grad.setColorAt(0.0, QColor('#EFF6FF'))
+            grad.setColorAt(1.0, QColor('#DBEAFE'))
+            icon_color = QColor('#3B82F6')
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(grad))
+        painter.drawRoundedRect(QRectF(0, 0, COVER_SIZE, COVER_SIZE), COVER_RADIUS, COVER_RADIUS)
 
-            # Draw sleek stylized book glyph
-            p = QPainterPath()
-            p.moveTo(16, 20)
-            p.lineTo(24, 20)
-            p.lineTo(28, 24)
-            p.lineTo(40, 24)
-            p.lineTo(40, 38)
-            p.lineTo(16, 38)
-            p.closeSubpath()
-            painter.setPen(QPen(icon_color, 1.6))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawPath(p)
-            painter.end()
-            self.cover_label.setPixmap(placeholder)
+        p = QPainterPath()
+        p.moveTo(16, 20)
+        p.lineTo(24, 20)
+        p.lineTo(28, 24)
+        p.lineTo(40, 24)
+        p.lineTo(40, 38)
+        p.lineTo(16, 38)
+        p.closeSubpath()
+        painter.setPen(QPen(icon_color, 1.6))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(p)
+        painter.end()
+        self.cover_label.setPixmap(placeholder)
 
-    def _apply_style(self, hover: bool = False) -> None:
-        is_dark = pcfg.darkmode
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        # Labels use an Ignored width policy, so elide to whatever they got.
+        for label, text, mode in (
+            (self.title_lbl, self.item.name, Qt.TextElideMode.ElideRight),
+            (self.path_lbl, self.item.path, Qt.TextElideMode.ElideMiddle),
+        ):
+            width = label.width()
+            if width > 0:
+                label.setText(label.fontMetrics().elidedText(text, mode, width))
 
-        if is_dark:
-            bg = '#1F2430' if hover else '#181C24'
-            border = '#388BFD' if hover else '#2D333B'
-            text_title = '#FFFFFF'
-            text_sub = '#8B949E'
-            badge_bg = 'rgba(56, 139, 253, 0.15)'
-            badge_fg = '#58A6FF'
-        else:
-            bg = '#F8FAFC' if hover else '#FFFFFF'
-            border = '#3B82F6' if hover else '#E2E8F0'
-            text_title = '#0F172A'
-            text_sub = '#64748B'
-            badge_bg = 'rgba(37, 99, 235, 0.1)'
-            badge_fg = '#2563EB'
+    def _set_style_state(self, name: str, value: bool) -> None:
+        """Toggle a dynamic property consumed by the launcher stylesheet.
 
-        border_width = '1.5px' if hover else '1px'
+        Cards share the dialog's single stylesheet (selectors such as
+        ``#FolderCardItemWidget[pressed="true"]``), so a state change only
+        re-polishes this card instead of parsing a per-card stylesheet.
+        Called from input handlers only, never from paint/polish events.
+        """
+        if bool(self.property(name)) == value:
+            return
+        self.setProperty(name, value)
+        style = self.style()
+        style.unpolish(self)
+        style.polish(self)
+        self.update()
 
-        self.setStyleSheet(
-            f'#FolderCardItemWidget {{'
-            f'  background-color: {bg};'
-            f'  border: {border_width} solid {border};'
-            f'  border-radius: 12px;'
-            f'}}'
-            f'#FolderCardItemWidget QLabel {{'
-            f'  background: transparent;'
-            f'  background-color: transparent;'
-            f'  border: none;'
-            f'}}'
-            f'#CardCoverLabel {{ background: transparent; background-color: transparent; border: none; }}'
-            f'#CardFolderTitle {{ color: {text_title}; background: transparent; background-color: transparent; }}'
-            f'#CardFolderPath {{ color: {text_sub}; background: transparent; background-color: transparent; }}'
-            f'#CardMetaLabel {{ color: {text_sub}; font-size: 11px; background: transparent; background-color: transparent; }}'
-            f'#CardPagesLabel {{'
-            f'  background-color: {badge_bg}; color: {badge_fg};'
-            f'  border-radius: 6px; padding: 2px 8px; font-size: 11px; font-weight: 600;'
-            f'}}'
-            f'#CardMissingTag {{'
-            f'  background-color: rgba(239, 68, 68, 0.14); color: #EF4444;'
-            f'  border: 1px solid rgba(239, 68, 68, 0.3); border-radius: 6px;'
-            f'  padding: 1px 7px; font-size: 10px; font-weight: 700;'
-            f'}}'
-        )
-
-    def enterEvent(self, event: QEvent) -> None:
-        self._apply_style(hover=True)
-        super().enterEvent(event)
-
-    def leaveEvent(self, event: QEvent) -> None:
-        self._apply_style(hover=False)
-        super().leaveEvent(event)
+    def _hit_action_button(self, pos: QPoint) -> bool:
+        return self.star_btn.geometry().contains(pos) or self.del_btn.geometry().contains(pos)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
-            if self.star_btn.geometry().contains(event.pos()) or self.del_btn.geometry().contains(event.pos()):
-                super().mousePressEvent(event)
-                return
-            self._is_pressed = True
-            border_color = '#2563EB' if not pcfg.darkmode else '#58A6FF'
-            bg_color = 'rgba(37, 99, 235, 0.08)' if not pcfg.darkmode else 'rgba(56, 139, 253, 0.12)'
-            self.setStyleSheet(
-                self.styleSheet() +
-                f'#FolderCardItemWidget {{ border: 1.5px solid {border_color}; background-color: {bg_color}; }}'
-            )
+        if event.button() == Qt.MouseButton.LeftButton and not self._hit_action_button(event.pos()):
+            self._set_style_state('pressed', True)
             event.accept()
             return
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and getattr(self, '_is_pressed', False):
-            self._is_pressed = False
-            if not self.star_btn.geometry().contains(event.pos()) and not self.del_btn.geometry().contains(event.pos()):
-                if self.rect().contains(event.pos()):
-                    self.folder_clicked.emit(self.item.path)
-                    event.accept()
-                    return
-        super().mouseReleaseEvent(event)
-
-    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
-            if not self.star_btn.geometry().contains(event.pos()) and not self.del_btn.geometry().contains(event.pos()):
+        if event.button() == Qt.MouseButton.LeftButton and bool(self.property('pressed')):
+            self._set_style_state('pressed', False)
+            if not self._hit_action_button(event.pos()) and self.rect().contains(event.pos()):
                 self.folder_clicked.emit(self.item.path)
                 event.accept()
                 return
-        super().mouseDoubleClickEvent(event)
+        super().mouseReleaseEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._set_style_state('pressed', False)
+        super().leaveEvent(event)
 
     def _on_star_toggled(self, starred: bool) -> None:
         self.item.starred = starred
-        self._apply_style(hover=self.underMouse())
+        self._set_style_state('starred', starred)
         self.star_toggled.emit(self.item.path, starred)
 
     def _on_delete_clicked(self) -> None:
@@ -636,7 +638,7 @@ class FolderLauncherDialog(OutsideClickFramelessMixin, QDialog):
         app_subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
         left_layout.addWidget(app_subtitle)
 
-        tag_badge = QLabel('v2.x • Deep Learning', self.left_sidebar)
+        tag_badge = QLabel(f'v{APP_VERSION}', self.left_sidebar)
         tag_badge.setObjectName('LauncherTagBadge')
         tag_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         left_layout.addWidget(tag_badge, 0, Qt.AlignmentFlag.AlignHCenter)
@@ -748,6 +750,8 @@ class FolderLauncherDialog(OutsideClickFramelessMixin, QDialog):
         self.search_input.setPlaceholderText(self.tr('🔍  Tìm kiếm chapter, tên truyện hoặc đường dẫn...'))
         self.search_input.setFixedHeight(38)
         self.search_input.textChanged.connect(self.on_search_changed)
+        self.search_input.returnPressed.connect(self._open_first_visible)
+        self.search_input.setToolTip(self.tr('Gõ để lọc, bấm Enter để mở kết quả đầu tiên'))
         filter_row.addWidget(self.search_input, 1)
 
         # Segmented Filter Pill Container
@@ -763,7 +767,7 @@ class FolderLauncherDialog(OutsideClickFramelessMixin, QDialog):
         self.btn_all.setChecked(True)
         self.btn_all.setFixedHeight(32)
         self.btn_all.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_all.clicked.connect(lambda: self.set_star_filter(False))
+        self.btn_all.clicked.connect(self._show_all)
         pill_layout.addWidget(self.btn_all)
 
         self.btn_starred = QPushButton(self.tr('⭐ Đã gắn sao'), filter_pill_box)
@@ -772,7 +776,7 @@ class FolderLauncherDialog(OutsideClickFramelessMixin, QDialog):
         self.btn_starred.setChecked(False)
         self.btn_starred.setFixedHeight(32)
         self.btn_starred.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_starred.clicked.connect(lambda: self.set_star_filter(True))
+        self.btn_starred.clicked.connect(self._show_starred)
         pill_layout.addWidget(self.btn_starred)
 
         filter_row.addWidget(filter_pill_box)
@@ -784,15 +788,16 @@ class FolderLauncherDialog(OutsideClickFramelessMixin, QDialog):
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll_area.viewport().setObjectName('LauncherScrollViewport')
-        self.scroll_area.viewport().setStyleSheet('background: transparent;')
-        self.scroll_area.setStyleSheet('background: transparent; border: none;')
+        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
         self.cards_content = QWidget()
         self.cards_content.setObjectName('LauncherCardsContent')
-        self.cards_content.setStyleSheet('background: transparent;')
         self.cards_layout = QVBoxLayout(self.cards_content)
         self.cards_layout.setContentsMargins(0, 0, 6, 0)
         self.cards_layout.setSpacing(8)
+        self._cards: List[FolderCardItemWidget] = []
+        self.empty_box = self._build_empty_state()
+        self.cards_layout.addWidget(self.empty_box)
         self.cards_layout.addStretch()
 
         self.scroll_area.setWidget(self.cards_content)
@@ -836,6 +841,16 @@ class FolderLauncherDialog(OutsideClickFramelessMixin, QDialog):
             btn_sec_border = '#30363D'
             primary_bg = 'qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #2563EB, stop:1 #1D4ED8)'
             primary_hover = 'qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #3B82F6, stop:1 #2563EB)'
+            card_bg = '#181C24'
+            card_hover_bg = '#1F2430'
+            card_border = '#2D333B'
+            card_hover_border = '#388BFD'
+            card_pressed_bg = 'rgba(56, 139, 253, 0.12)'
+            card_starred_border = 'rgba(245, 158, 11, 0.45)'
+            badge_bg = 'rgba(56, 139, 253, 0.15)'
+            badge_fg = '#58A6FF'
+            empty_title = '#8B949E'
+            empty_sub = '#6E7681'
         else:
             surface_bg = '#FFFFFF'
             surface_border = '#E2E8F0'
@@ -855,6 +870,16 @@ class FolderLauncherDialog(OutsideClickFramelessMixin, QDialog):
             btn_sec_border = '#E2E8F0'
             primary_bg = 'qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #2563EB, stop:1 #1D4ED8)'
             primary_hover = 'qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #3B82F6, stop:1 #2563EB)'
+            card_bg = '#FFFFFF'
+            card_hover_bg = '#F8FAFC'
+            card_border = '#E2E8F0'
+            card_hover_border = '#3B82F6'
+            card_pressed_bg = 'rgba(37, 99, 235, 0.08)'
+            card_starred_border = 'rgba(245, 158, 11, 0.55)'
+            badge_bg = 'rgba(37, 99, 235, 0.1)'
+            badge_fg = '#2563EB'
+            empty_title = '#64748B'
+            empty_sub = '#94A3B8'
 
         style = f"""
         #LauncherSurface {{
@@ -989,16 +1014,58 @@ class FolderLauncherDialog(OutsideClickFramelessMixin, QDialog):
             border-radius: 7px;
             padding: 0 14px;
             font-size: 12px;
-            font-weight: 500;
+            font-weight: 600;
         }}
         #LauncherFilterPill:checked {{
             background-color: {pill_active_bg};
             color: {text_main};
-            font-weight: 700;
         }}
         #LauncherFilterPill:hover:!checked {{
             color: {text_main};
         }}
+        #FolderCardItemWidget {{
+            background-color: {card_bg};
+            border: 1px solid {card_border};
+            border-radius: 12px;
+        }}
+        #FolderCardItemWidget[starred="true"] {{
+            border-color: {card_starred_border};
+        }}
+        #FolderCardItemWidget:hover {{
+            background-color: {card_hover_bg};
+            border-color: {card_hover_border};
+        }}
+        #FolderCardItemWidget[pressed="true"] {{
+            background-color: {card_pressed_bg};
+            border-color: {card_hover_border};
+        }}
+        #FolderCardItemWidget QLabel {{
+            background: transparent;
+            border: none;
+        }}
+        #CardFolderTitle {{ color: {text_main}; }}
+        #FolderCardItemWidget[missing="true"] #CardFolderTitle {{ color: {text_sub}; }}
+        #CardFolderPath {{ color: {text_sub}; }}
+        #CardMetaLabel {{ color: {text_sub}; font-size: 11px; }}
+        #FolderCardItemWidget #CardPagesLabel {{
+            background-color: {badge_bg};
+            color: {badge_fg};
+            border-radius: 6px;
+            padding: 2px 8px;
+            font-size: 11px;
+            font-weight: 600;
+        }}
+        #FolderCardItemWidget #CardMissingTag {{
+            background-color: rgba(239, 68, 68, 0.14);
+            color: #EF4444;
+            border: 1px solid rgba(239, 68, 68, 0.3);
+            border-radius: 6px;
+            padding: 1px 7px;
+            font-size: 10px;
+            font-weight: 700;
+        }}
+        #LauncherEmptyTitle {{ color: {empty_title}; }}
+        #LauncherEmptySub {{ color: {empty_sub}; }}
         #LauncherStatsLabel {{
             color: {text_sub};
             font-size: 11px;
@@ -1032,82 +1099,122 @@ class FolderLauncherDialog(OutsideClickFramelessMixin, QDialog):
         """
         self.setStyleSheet(style)
 
+    def _show_all(self) -> None:
+        self.set_star_filter(False)
+
+    def _show_starred(self) -> None:
+        self.set_star_filter(True)
+
     def set_star_filter(self, starred_only: bool) -> None:
         self.filter_starred_only = starred_only
         self.btn_all.setChecked(not starred_only)
         self.btn_starred.setChecked(starred_only)
-        self.refresh_list()
+        self._apply_filter()
 
     def on_search_changed(self, text: str) -> None:
         self.search_query = text
-        self.refresh_list()
+        self._apply_filter()
 
     def _update_stats_and_filter_counts(self) -> None:
-        total_items = len(self.manager.get_items())
-        total_starred = len(self.manager.get_items(filter_starred=True))
-        self.btn_all.setText(self.tr(f'Tất cả ({total_items})'))
-        self.btn_starred.setText(self.tr(f'⭐ Đã gắn sao ({total_starred})'))
+        items = self.manager.get_items()
+        total_items = len(items)
+        total_starred = sum(1 for item in items if item.starred)
+        self.btn_all.setText(self.tr('Tất cả ({0})').format(total_items))
+        self.btn_starred.setText(self.tr('⭐ Đã gắn sao ({0})').format(total_starred))
         self.stats_lbl.setText(
-            self.tr(f'Đang lưu {total_items} thư mục  •  {total_starred} có gắn sao ⭐')
+            self.tr('Đang lưu {0} thư mục  •  {1} có gắn sao ⭐').format(total_items, total_starred)
         )
+
+    def _build_empty_state(self) -> QWidget:
+        empty_box = QWidget(self.cards_content)
+        empty_layout = QVBoxLayout(empty_box)
+        empty_layout.setContentsMargins(0, 50, 0, 50)
+        empty_layout.setSpacing(12)
+        empty_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self.empty_icon = QLabel(empty_box)
+        f = self.empty_icon.font()
+        f.setPointSize(36)
+        self.empty_icon.setFont(f)
+        self.empty_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_layout.addWidget(self.empty_icon)
+
+        self.empty_title = QLabel(empty_box)
+        self.empty_title.setObjectName('LauncherEmptyTitle')
+        f_t = self.empty_title.font()
+        f_t.setPointSize(12)
+        f_t.setBold(True)
+        self.empty_title.setFont(f_t)
+        self.empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_title.setWordWrap(True)
+        empty_layout.addWidget(self.empty_title)
+
+        self.empty_sub = QLabel(empty_box)
+        self.empty_sub.setObjectName('LauncherEmptySub')
+        self.empty_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_sub.setWordWrap(True)
+        empty_layout.addWidget(self.empty_sub)
+        return empty_box
 
     def refresh_list(self) -> None:
-        while self.cards_layout.count() > 1:
-            item = self.cards_layout.takeAt(0)
-            widget = item.widget()
-            if widget:
-                widget.deleteLater()
+        """Rebuild the cards from history.
 
-        items = self.manager.get_items(
-            filter_starred=self.filter_starred_only,
-            query=self.search_query,
-        )
+        Only list mutations (open/clear) rebuild; search and the star filter
+        just toggle card visibility in :meth:`_apply_filter`, so typing never
+        re-creates widgets or re-reads covers.
+        """
+        for card in self._cards:
+            self.cards_layout.removeWidget(card)
+            card.deleteLater()
+        self._cards = []
 
-        self._update_stats_and_filter_counts()
-
-        if not items:
-            empty_box = QWidget(self.cards_content)
-            empty_layout = QVBoxLayout(empty_box)
-            empty_layout.setContentsMargins(0, 50, 0, 50)
-            empty_layout.setSpacing(12)
-            empty_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-
-            empty_icon = QLabel('📚', empty_box)
-            f = empty_icon.font()
-            f.setPointSize(36)
-            empty_icon.setFont(f)
-            empty_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            empty_layout.addWidget(empty_icon)
-
-            empty_title = QLabel(
-                self.tr('Chưa có thư mục nào trong danh sách') if not self.filter_starred_only else self.tr('Chưa có thư mục nào được gắn sao ⭐'),
-                empty_box,
-            )
-            f_t = empty_title.font()
-            f_t.setPointSize(12)
-            f_t.setBold(True)
-            empty_title.setFont(f_t)
-            empty_title.setStyleSheet('color: #8B949E;' if pcfg.darkmode else 'color: #64748B;')
-            empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            empty_layout.addWidget(empty_title)
-
-            empty_sub = QLabel(
-                self.tr('Bấm nút "Mở thư mục mới..." ở cột bên trái để bắt đầu dịch truyện!'),
-                empty_box,
-            )
-            empty_sub.setStyleSheet('color: #6E7681;' if pcfg.darkmode else 'color: #94A3B8;')
-            empty_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            empty_layout.addWidget(empty_sub)
-
-            self.cards_layout.insertWidget(0, empty_box)
-            return
-
-        for idx, item_data in enumerate(items):
+        for idx, item_data in enumerate(self.manager.get_items()):
             card = FolderCardItemWidget(item_data, self.cards_content)
             card.folder_clicked.connect(self.on_select_folder)
             card.star_toggled.connect(self._on_star_toggled)
             card.item_deleted.connect(self._on_item_deleted)
             self.cards_layout.insertWidget(idx, card)
+            self._cards.append(card)
+        self._apply_filter()
+
+    def _apply_filter(self) -> None:
+        # The history manager owns matching rules; cards only mirror the result.
+        matches = {
+            item.path
+            for item in self.manager.get_items(
+                filter_starred=self.filter_starred_only,
+                query=self.search_query,
+            )
+        }
+        visible = 0
+        for card in self._cards:
+            show = card.item.path in matches
+            card.setVisible(show)
+            visible += show
+        self._update_stats_and_filter_counts()
+
+        if visible:
+            self.empty_box.hide()
+            return
+        if self.search_query.strip() and self._cards:
+            self.empty_icon.setText('🔎')
+            self.empty_title.setText(self.tr('Không tìm thấy kết quả phù hợp'))
+            self.empty_sub.setText(self.tr('Thử từ khóa khác, hoặc tìm theo một phần đường dẫn.'))
+        elif self.filter_starred_only:
+            self.empty_icon.setText('⭐')
+            self.empty_title.setText(self.tr('Chưa có thư mục nào được gắn sao ⭐'))
+            self.empty_sub.setText(self.tr('Bấm ngôi sao trên một thẻ để giữ nó khi dọn dẹp lịch sử.'))
+        else:
+            self.empty_icon.setText('📚')
+            self.empty_title.setText(self.tr('Chưa có thư mục nào trong danh sách'))
+            self.empty_sub.setText(self.tr('Bấm nút "Mở thư mục mới..." ở cột bên trái để bắt đầu dịch truyện!'))
+        self.empty_box.show()
+
+    def _open_first_visible(self) -> None:
+        for card in self._cards:
+            if not card.isHidden():
+                self.on_select_folder(card.item.path)
+                return
 
     def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)
@@ -1120,6 +1227,7 @@ class FolderLauncherDialog(OutsideClickFramelessMixin, QDialog):
                 self.move(geo.topLeft())
         if not getattr(self, '_fade_in_started', False):
             self._fade_in_started = True
+            self.search_input.setFocus()
             self.setWindowOpacity(0.0)
             self._fade_anim = QPropertyAnimation(self, b"windowOpacity")
             self._fade_anim.setDuration(160)
@@ -1166,14 +1274,17 @@ class FolderLauncherDialog(OutsideClickFramelessMixin, QDialog):
 
     def _on_star_toggled(self, folder_path: str, starred: bool) -> None:
         self.manager.set_star(folder_path, starred)
-        if self.filter_starred_only and not starred:
-            self.refresh_list()
-        else:
-            self._update_stats_and_filter_counts()
+        self._apply_filter()
 
     def _on_item_deleted(self, folder_path: str) -> None:
         self.manager.remove(folder_path)
-        self.refresh_list()
+        for card in self._cards:
+            if card.item.path == folder_path:
+                self._cards.remove(card)
+                self.cards_layout.removeWidget(card)
+                card.deleteLater()
+                break
+        self._apply_filter()
 
     def on_clear_history(self) -> None:
         self.manager.clear_history()
@@ -1187,8 +1298,9 @@ class FolderLauncherDialog(OutsideClickFramelessMixin, QDialog):
             self.tr('Chọn thư mục truyện tranh / comic'),
             initial_dir or '',
         )
+        # The main window records history once the project has loaded, so the
+        # folder is not scanned here a second time.
         if folder_path and osp.isdir(folder_path):
-            self.manager.add_or_update(folder_path)
             self.on_select_folder(folder_path)
 
     def closeEvent(self, event) -> None:
