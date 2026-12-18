@@ -6,12 +6,95 @@ import os.path as osp
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, NamedTuple, Optional, Tuple
 
 from ballontranslator.utils import shared
+from ballontranslator.utils.config import RunStatus
 from ballontranslator.utils.logger import logger as LOGGER
 
 SUPPORTED_IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff'}
+
+# Must match ProjImgTrans.proj_name(); importing proj_imgtrans here would pull
+# OpenCV/docx into the launcher just to build a file name.
+PROJECT_FILE_PREFIX = 'imgtrans_'
+
+
+class TranslationProgress(NamedTuple):
+    """Translated pages out of the pages recorded in a folder's project.
+
+    >>> TranslationProgress(3, 4).complete
+    False
+    """
+
+    translated: int
+    total: int
+
+    @property
+    def complete(self) -> bool:
+        return self.total > 0 and self.translated >= self.total
+
+
+# Progress keyed by project file path, valid while (mtime_ns, size) match. The
+# launcher rebuilds every row on open, star and delete, so unchanged projects
+# must not be parsed again each time.
+_PROGRESS_CACHE: Dict[str, Tuple[Tuple[int, int], Optional[TranslationProgress]]] = {}
+
+
+def _page_is_translated(blocks: object, image_info: object) -> bool:
+    """A page is done when the pipeline finished translating it, or when every
+    text block already holds a translation (pages translated by hand never set
+    the pipeline flag)."""
+    if isinstance(image_info, dict):
+        try:
+            if int(image_info.get('finish_code', 0)) & RunStatus.FIN_TRANSLATE:
+                return True
+        except (TypeError, ValueError):
+            pass
+    if not isinstance(blocks, list) or not blocks:
+        return False
+    return all(
+        isinstance(blk, dict) and str(blk.get('translation') or '').strip()
+        for blk in blocks
+    )
+
+
+def read_translation_progress(folder_path: str) -> Optional[TranslationProgress]:
+    """Count translated pages from the folder's saved project file.
+
+    Returns None when the folder has no readable project yet; reading never
+    modifies the project.
+
+    >>> read_translation_progress('/non_existent_path_xyz') is None
+    True
+    """
+    proj_path = osp.join(folder_path, PROJECT_FILE_PREFIX + osp.basename(osp.normpath(folder_path)) + '.json')
+    try:
+        stat = os.stat(proj_path)
+    except OSError:
+        return None
+    signature = (stat.st_mtime_ns, stat.st_size)
+    cached = _PROGRESS_CACHE.get(proj_path)
+    if cached is not None and cached[0] == signature:
+        return cached[1]
+
+    progress: Optional[TranslationProgress] = None
+    try:
+        with open(proj_path, 'r', encoding='utf-8') as f:
+            proj_dict = json.load(f)
+        pages = proj_dict.get('pages')
+        if isinstance(pages, dict):
+            image_info = proj_dict.get('image_info')
+            if not isinstance(image_info, dict):
+                image_info = {}
+            translated = sum(
+                1 for name, blocks in pages.items()
+                if _page_is_translated(blocks, image_info.get(name))
+            )
+            progress = TranslationProgress(translated, len(pages))
+    except Exception as e:
+        LOGGER.warning(f'Failed to read translation progress from {proj_path}: {e}')
+    _PROGRESS_CACHE[proj_path] = (signature, progress)
+    return progress
 
 
 @dataclass

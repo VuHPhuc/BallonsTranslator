@@ -5,11 +5,20 @@ import unittest
 import json
 import time
 
+from unittest.mock import patch
+
+import numpy as np
+
 from ballontranslator.utils.folder_history import (
     FolderHistoryItem,
     FolderHistoryManager,
+    TranslationProgress,
     count_folder_images,
+    read_translation_progress,
 )
+from ballontranslator.utils.io_utils import imwrite
+from ballontranslator.utils.proj_imgtrans import ProjImgTrans
+from ballontranslator.utils.textblock import TextBlock
 
 
 class TestFolderHistoryManager(unittest.TestCase):
@@ -140,3 +149,66 @@ class TestFolderHistoryManager(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestTranslationProgress(unittest.TestCase):
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.folder = osp.join(self.temp_dir.name, 'chapter_01')
+        os.makedirs(self.folder)
+        for name in ('001.png', '002.png', '003.png', '004.png'):
+            imwrite(osp.join(self.folder, name), np.full((8, 8, 3), 255, np.uint8))
+        self.project = ProjImgTrans()
+        self.project.load(self.folder)
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def test_folder_without_project_has_no_progress(self):
+        empty = osp.join(self.temp_dir.name, 'never_opened')
+        os.makedirs(empty)
+        self.assertIsNone(read_translation_progress(empty))
+
+    def test_counts_pipeline_and_hand_translated_pages(self):
+        self.assertEqual(read_translation_progress(self.folder), TranslationProgress(0, 4))
+
+        # Pipeline-finished page, even without text blocks.
+        self.project.mark_translation_finished('001.png', 'Vietnamese')
+        # Hand-translated page: every block has a translation, no pipeline flag.
+        self.project.pages['002.png'] = [
+            TextBlock(xyxy=[0, 0, 4, 4], text=['a'], translation='xin chào'),
+            TextBlock(xyxy=[4, 4, 8, 8], text=['b'], translation='tạm biệt'),
+        ]
+        # Partly translated page does not count.
+        self.project.pages['003.png'] = [
+            TextBlock(xyxy=[0, 0, 4, 4], text=['a'], translation='xong'),
+            TextBlock(xyxy=[4, 4, 8, 8], text=['b'], translation='  '),
+        ]
+        self.project.save()
+
+        progress = read_translation_progress(self.folder)
+        self.assertEqual(progress, TranslationProgress(2, 4))
+        self.assertFalse(progress.complete)
+
+    def test_rereads_only_after_the_project_changes(self):
+        self.assertEqual(read_translation_progress(self.folder).translated, 0)
+        with patch('ballontranslator.utils.folder_history.json.load', wraps=json.load) as spy:
+            read_translation_progress(self.folder)
+            self.assertEqual(spy.call_count, 0)
+
+            for name in self.project.pages:
+                self.project.mark_translation_finished(name, 'Vietnamese')
+            self.project.save()
+            progress = read_translation_progress(self.folder)
+            self.assertEqual(spy.call_count, 1)
+        self.assertTrue(progress.complete)
+
+    def test_malformed_project_warns_and_keeps_file(self):
+        proj_path = self.project.proj_path
+        with open(proj_path, 'w', encoding='utf-8') as f:
+            f.write('{not json')
+        with self.assertLogs('BallonTranslator', level='WARNING'):
+            self.assertIsNone(read_translation_progress(self.folder))
+        with open(proj_path, 'r', encoding='utf-8') as f:
+            self.assertEqual(f.read(), '{not json')

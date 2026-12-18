@@ -103,6 +103,42 @@ class TestFolderLauncherDialogUI(unittest.TestCase):
             dialog.close()
             dialog.deleteLater()
 
+    def test_card_shows_translation_progress_from_project(self):
+        import tempfile
+        import numpy as np
+        from ballontranslator.ui.folder_launcher_dialog import (
+            FolderCardItemWidget,
+            TranslationProgressIndicator,
+        )
+        from ballontranslator.utils.folder_history import FolderHistoryItem
+        from ballontranslator.utils.io_utils import imwrite
+        from ballontranslator.utils.proj_imgtrans import ProjImgTrans
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            folder = osp.join(temp_dir, 'chapter_02')
+            os.makedirs(folder)
+            for name in ('001.png', '002.png'):
+                imwrite(osp.join(folder, name), np.full((8, 8, 3), 255, np.uint8))
+            project = ProjImgTrans()
+            project.load(folder)
+            project.mark_translation_finished('001.png', 'Vietnamese')
+            project.save()
+
+            translated = FolderCardItemWidget(FolderHistoryItem(path=folder, name='chapter_02'))
+            never_opened = FolderCardItemWidget(
+                FolderHistoryItem(path=temp_dir, name=osp.basename(temp_dir))
+            )
+            try:
+                indicator = translated.findChild(TranslationProgressIndicator)
+                self.assertIsNotNone(indicator)
+                self.assertEqual(tuple(indicator.progress), (1, 2))
+                self.assertEqual(indicator.toolTip(), '1/2 trang đã dịch')
+                self.assertFalse(translated.grab().isNull())
+                self.assertIsNone(never_opened.findChild(TranslationProgressIndicator))
+            finally:
+                translated.deleteLater()
+                never_opened.deleteLater()
+
     def test_launcher_dialog_reject_on_close(self):
         from ballontranslator.ui.folder_launcher_dialog import FolderLauncherDialog
         dialog = FolderLauncherDialog()

@@ -54,6 +54,8 @@ from ballontranslator.utils.config import pcfg
 from ballontranslator.utils.folder_history import (
     FolderHistoryItem,
     FolderHistoryManager,
+    TranslationProgress,
+    read_translation_progress,
 )
 from ballontranslator.utils.version import APP_VERSION
 
@@ -81,6 +83,7 @@ _PALETTES: Dict[bool, Dict[str, str]] = {
         'primary_hover': '#44403C',
         'danger': '#DC2626',
         'star': '#D97706',
+        'success': '#16A34A',
         'logo_bg': '#FFFFFF',
     },
     True: {
@@ -97,6 +100,7 @@ _PALETTES: Dict[bool, Dict[str, str]] = {
         'primary_hover': '#D6D3D1',
         'danger': '#F87171',
         'star': '#F59E0B',
+        'success': '#4ADE80',
         'logo_bg': '#FFFFFF',
     },
 }
@@ -319,8 +323,46 @@ class VectorDeleteButton(QAbstractButton):
         painter.drawLine(QPointF(end, inset), QPointF(inset, end))
 
 
+class TranslationProgressIndicator(QWidget):
+    """Compact "translated/total" count above a thin bar, green once done."""
+
+    def __init__(self, progress: TranslationProgress, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.progress = progress
+        self.setFixedSize(56, 30)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+    def paintEvent(self, event) -> None:
+        palette = launcher_palette()
+        translated, total = self.progress
+        complete = self.progress.complete
+        accent = QColor(palette['success'] if complete else palette['sub'])
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        font = painter.font()
+        font.setPixelSize(11)
+        painter.setFont(font)
+        painter.setPen(accent)
+        painter.drawText(
+            QRectF(0, 0, self.width(), 18),
+            int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
+            f'{translated}/{total}',
+        )
+
+        bar = QRectF(0, 22, self.width(), 3)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(palette['border']))
+        painter.drawRoundedRect(bar, 1.5, 1.5)
+        ratio = min(1.0, translated / total) if total > 0 else 0.0
+        if ratio > 0:
+            painter.setBrush(QColor(palette['success']) if complete else QColor(palette['text']))
+            painter.drawRoundedRect(QRectF(bar.x(), bar.y(), max(3.0, bar.width() * ratio), bar.height()), 1.5, 1.5)
+
+
 class FolderCardItemWidget(QFrame):
-    """One history row: cover, name, page count/time/path, star and remove."""
+    """One history row: cover, name, page count/time/path, translation
+    progress, star and remove."""
 
     folder_clicked = Signal(str)
     star_toggled = Signal(str, bool)
@@ -384,6 +426,16 @@ class FolderCardItemWidget(QFrame):
         text_col.addLayout(meta_row)
 
         row.addLayout(text_col, 1)
+
+        # Folders never opened in the app have no project yet, so no progress.
+        self.progress = None if missing else read_translation_progress(item.path)
+        if self.progress is not None and self.progress.total > 0:
+            indicator = TranslationProgressIndicator(self.progress, self)
+            indicator.setToolTip(
+                self.tr('{0}/{1} trang đã dịch').format(*self.progress)
+            )
+            row.addWidget(indicator)
+            row.addSpacing(4)
 
         self.star_btn = VectorStarButton(starred=item.starred, parent=self)
         self.star_btn.toggled_star.connect(self._on_star_toggled)
