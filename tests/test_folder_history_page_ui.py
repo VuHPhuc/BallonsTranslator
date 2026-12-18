@@ -228,6 +228,103 @@ class TestFolderLauncherDialogUI(unittest.TestCase):
                     dialog.deleteLater()
                     QApplication.processEvents()
 
+    def test_arrow_keys_choose_the_row_enter_opens(self):
+        import tempfile
+        from unittest.mock import patch
+        from qtpy.QtTest import QTest
+        from ballontranslator.ui.folder_launcher_dialog import FolderLauncherDialog
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            manager = FolderHistoryManager(file_path=osp.join(temp_dir, 'history.json'))
+            for order, name in enumerate(('ch1', 'ch2', 'ch3')):
+                folder = osp.join(temp_dir, name)
+                os.makedirs(folder)
+                manager.add_or_update(folder)
+                manager.get_items(query=name)[0].last_opened = 100 - order  # ch1 first
+            paths = {item.name: item.path for item in manager.get_items()}
+
+            with patch.object(FolderHistoryManager, '_instance', manager):
+                dialog = FolderLauncherDialog()
+                dialog.show()
+                try:
+                    current = lambda: [c.item.name for c in dialog._cards if c.property('current')]
+                    self.assertEqual(current(), ['ch1'])
+
+                    QTest.keyClick(dialog.search_input, Qt.Key.Key_Down)
+                    self.assertEqual(current(), ['ch2'])
+                    for _ in range(3):
+                        QTest.keyClick(dialog.search_input, Qt.Key.Key_Down)
+                    self.assertEqual(current(), ['ch3'])
+                    QTest.keyClick(dialog.search_input, Qt.Key.Key_Up)
+                    self.assertEqual(current(), ['ch2'])
+
+                    # Starring rebuilds the list; the chosen row stays chosen.
+                    dialog._on_star_toggled(paths['ch2'], True)
+                    self.assertEqual(current(), ['ch2'])
+
+                    # Filtering away the chosen row moves to the first match.
+                    QTest.keyClicks(dialog.search_input, 'ch3')
+                    self.assertEqual(current(), ['ch3'])
+                    QTest.keyClick(dialog.search_input, Qt.Key.Key_Return)
+                    self.assertEqual(dialog.selected_folder, paths['ch3'])
+                finally:
+                    dialog.close()
+                    dialog.deleteLater()
+                    QApplication.processEvents()
+
+    def test_dropping_a_folder_or_page_opens_its_folder(self):
+        import tempfile
+        from unittest.mock import patch
+        from qtpy.QtCore import QMimeData, QPoint, QPointF, QUrl
+        from qtpy.QtGui import QDragEnterEvent, QDragLeaveEvent, QDropEvent
+        from ballontranslator.ui.folder_launcher_dialog import FolderLauncherDialog
+
+        def mime_for(*urls):
+            mime = QMimeData()
+            mime.setUrls(list(urls))
+            return mime
+
+        copy = Qt.DropAction.CopyAction
+        left = Qt.MouseButton.LeftButton
+        no_mod = Qt.KeyboardModifier.NoModifier
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            chapter = osp.join(temp_dir, 'chapter 7')
+            os.makedirs(chapter)
+            page = osp.join(chapter, '001.png')
+            open(page, 'wb').close()
+            manager = FolderHistoryManager(file_path=osp.join(temp_dir, 'history.json'))
+
+            with patch.object(FolderHistoryManager, '_instance', manager):
+                dialog = FolderLauncherDialog()
+                try:
+                    self.assertFalse(dialog.search_input.acceptDrops())
+
+                    web = mime_for(QUrl('https://example.com/a.png'))
+                    enter = QDragEnterEvent(QPoint(5, 5), copy, web, left, no_mod)
+                    dialog.dragEnterEvent(enter)
+                    self.assertFalse(enter.isAccepted())
+
+                    folder_drag = mime_for(QUrl.fromLocalFile(chapter))
+                    enter = QDragEnterEvent(QPoint(5, 5), copy, folder_drag, left, no_mod)
+                    dialog.dragEnterEvent(enter)
+                    self.assertTrue(enter.isAccepted())
+                    self.assertTrue(dialog.right_panel.property('drop_active'))
+                    self.assertEqual(dialog.title_lbl.text(), 'Thả thư mục vào đây để mở')
+                    dialog.dragLeaveEvent(QDragLeaveEvent())
+                    self.assertFalse(dialog.right_panel.property('drop_active'))
+                    self.assertEqual(dialog.title_lbl.text(), 'Chọn chapter để tiếp tục dịch')
+
+                    # Dropping a page image opens the chapter that holds it.
+                    page_drop = mime_for(QUrl.fromLocalFile(page))
+                    dialog.dropEvent(QDropEvent(QPointF(5, 5), copy, page_drop, left, no_mod))
+                    self.assertEqual(osp.normpath(dialog.selected_folder), osp.normpath(chapter))
+                    self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
+                finally:
+                    dialog.close()
+                    dialog.deleteLater()
+                    QApplication.processEvents()
+
     def test_launcher_dialog_reject_on_close(self):
         from ballontranslator.ui.folder_launcher_dialog import FolderLauncherDialog
         dialog = FolderLauncherDialog()

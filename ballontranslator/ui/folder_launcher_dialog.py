@@ -24,7 +24,10 @@ from qtpy.QtGui import (
     QColor,
     QContextMenuEvent,
     QDesktopServices,
+    QDragEnterEvent,
+    QDropEvent,
     QImageReader,
+    QKeyEvent,
     QMovie,
     QMouseEvent,
     QPainter,
@@ -611,11 +614,16 @@ class FolderLauncherDialog(OutsideClickFramelessMixin, QDialog):
         self.fox_movie: Optional[QMovie] = None
         self._cards: List[FolderCardItemWidget] = []
         self._group_labels: List[QLabel] = []
+        # Row that Enter opens; moved with Up/Down from the search box. Kept
+        # by path so it survives list rebuilds after star/remove.
+        self._current_path: Optional[str] = None
 
         self.setFixedWidth(940)
         self.setFixedHeight(610)
         self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        # A folder (or an image inside it) dropped anywhere opens it.
+        self.setAcceptDrops(True)
 
         outer_layout = QVBoxLayout(self)
         outer_layout.setContentsMargins(0, 0, 0, 0)
@@ -696,7 +704,10 @@ class FolderLauncherDialog(OutsideClickFramelessMixin, QDialog):
 
         layout.addStretch()
 
-        tip = QLabel(self.tr('Bấm Ctrl+O trong màn hình dịch để mở lại thư viện này.'), self.left_sidebar)
+        tip = QLabel(
+            self.tr('Kéo thả thư mục vào đây để mở nhanh.\nBấm Ctrl+O trong màn hình dịch để mở lại thư viện này.'),
+            self.left_sidebar,
+        )
         tip.setObjectName('LauncherTipDesc')
         tip.setWordWrap(True)
         tip.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -742,11 +753,15 @@ class FolderLauncherDialog(OutsideClickFramelessMixin, QDialog):
 
         self.search_input = QLineEdit(self.right_panel)
         self.search_input.setObjectName('LauncherSearchInput')
-        self.search_input.setPlaceholderText(self.tr('Tìm chapter hoặc đường dẫn'))
+        # Dropped folders go to the dialog instead of pasting their path here.
+        self.search_input.setAcceptDrops(False)
+        self.search_input.setPlaceholderText(
+            self.tr('Tìm chapter hoặc đường dẫn   ·   ↑↓ chọn, Enter mở')
+        )
         self.search_input.setToolTip(self.tr('Gõ để lọc, bấm Enter để mở kết quả đầu tiên'))
         self.search_input.setFixedHeight(34)
         self.search_input.textChanged.connect(self.on_search_changed)
-        self.search_input.returnPressed.connect(self._open_first_visible)
+        self.search_input.returnPressed.connect(self._activate_current)
         filter_row.addWidget(self.search_input, 1)
         filter_row.addSpacing(6)
 
@@ -837,9 +852,11 @@ class FolderLauncherDialog(OutsideClickFramelessMixin, QDialog):
         }}
         #LauncherRightPanel {{
             background-color: {c['bg']};
+            border: 2px dashed transparent;
             border-top-right-radius: 14px;
             border-bottom-right-radius: 14px;
         }}
+        #LauncherRightPanel[drop_active="true"] {{ border-color: {c['faint']}; }}
         #LauncherAnimBox {{
             background-color: {c['logo_bg']};
             border: 1px solid {c['border']};
@@ -927,6 +944,7 @@ class FolderLauncherDialog(OutsideClickFramelessMixin, QDialog):
             border-radius: 8px;
         }}
         #FolderCardItemWidget:hover {{ background-color: {c['hover']}; }}
+        #FolderCardItemWidget[current="true"] {{ background-color: {c['hover']}; }}
         #FolderCardItemWidget[pressed="true"] {{ background-color: {c['pressed']}; }}
         #FolderCardItemWidget QLabel {{ background: transparent; border: none; }}
         #CardFolderTitle {{ color: {c['text']}; font-size: 13px; font-weight: 500; }}
@@ -1042,6 +1060,10 @@ class FolderLauncherDialog(OutsideClickFramelessMixin, QDialog):
             label.setVisible(label.property('starred_group') in visible_groups)
         self._update_stats_and_filter_counts()
 
+        visible = self._visible_cards()
+        current = next((c for c in visible if c.item.path == self._current_path), None)
+        self._set_current(current or (visible[0] if visible else None))
+
         if visible_groups:
             self.empty_box.hide()
             return
@@ -1056,11 +1078,93 @@ class FolderLauncherDialog(OutsideClickFramelessMixin, QDialog):
             self.empty_sub.setText(self.tr('Bấm "Mở thư mục mới…" để bắt đầu dịch.'))
         self.empty_box.show()
 
-    def _open_first_visible(self) -> None:
-        for card in self._cards:
-            if not card.isHidden():
-                card.activate()
-                return
+    # -------------------------------------------------------------- drag & drop
+    @staticmethod
+    def _dropped_folder(event: QDropEvent) -> Optional[str]:
+        """Folder to open from a drop: the folder itself, or a dropped file's
+        folder (dragging a page image opens its chapter)."""
+        mime = event.mimeData()
+        if mime is None or not mime.hasUrls():
+            return None
+        for url in mime.urls():
+            if not url.isLocalFile():
+                continue
+            path = url.toLocalFile()
+            if osp.isdir(path):
+                return path
+            if osp.isfile(path):
+                return osp.dirname(path)
+        return None
+
+    def _set_drop_active(self, active: bool) -> None:
+        if bool(self.right_panel.property('drop_active')) == active:
+            return
+        self.right_panel.setProperty('drop_active', active)
+        style = self.right_panel.style()
+        style.unpolish(self.right_panel)
+        style.polish(self.right_panel)
+        self.title_lbl.setText(
+            self.tr('Thả thư mục vào đây để mở') if active
+            else self.tr('Chọn chapter để tiếp tục dịch')
+        )
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if self._dropped_folder(event) is None:
+            event.ignore()
+            return
+        self._set_drop_active(True)
+        event.acceptProposedAction()
+
+    def dragMoveEvent(self, event) -> None:
+        event.acceptProposedAction()
+
+    def dragLeaveEvent(self, event) -> None:
+        self._set_drop_active(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        self._set_drop_active(False)
+        folder = self._dropped_folder(event)
+        if folder is None:
+            event.ignore()
+            return
+        event.acceptProposedAction()
+        self.on_select_folder(folder)
+
+    # ------------------------------------------------------------ keyboard rows
+    def _visible_cards(self) -> List[FolderCardItemWidget]:
+        return [card for card in self._cards if not card.isHidden()]
+
+    def _set_current(self, card: Optional[FolderCardItemWidget]) -> None:
+        for other in self._cards:
+            if other is not card:
+                other._set_style_state('current', False)
+        self._current_path = card.item.path if card is not None else None
+        if card is not None:
+            card._set_style_state('current', True)
+            self.scroll_area.ensureWidgetVisible(card, 0, 8)
+
+    def _move_current(self, step: int) -> None:
+        visible = self._visible_cards()
+        if not visible:
+            return
+        index = next((i for i, c in enumerate(visible) if c.item.path == self._current_path), -1)
+        index = min(max(index + step, 0), len(visible) - 1)
+        self._set_current(visible[index])
+
+    def _activate_current(self) -> None:
+        current = next((c for c in self._visible_cards() if c.item.path == self._current_path), None)
+        if current is not None:
+            current.activate()
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        # The search box ignores Up/Down, so they arrive here while typing.
+        key = event.key()
+        if key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+            self._move_current(-1 if key == Qt.Key.Key_Up else 1)
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     # ----------------------------------------------------------------- window
 
