@@ -8,7 +8,7 @@ import time
 
 from tqdm import tqdm
 from qtpy.QtWidgets import QAction, QFileDialog, QMenu, QHBoxLayout, QVBoxLayout, QApplication, QStackedWidget, QSplitter, QListWidget, QShortcut, QListWidgetItem, QMessageBox, QTextEdit, QPlainTextEdit, QDialog, QWidget, QColorDialog
-from qtpy.QtCore import Qt, QPoint, QSize, QEvent, Signal, QTimer
+from qtpy.QtCore import Qt, QPoint, QSize, QEvent, Signal, QTimer, QFileSystemWatcher
 from qtpy.QtGui import QContextMenuEvent, QTextCursor, QGuiApplication, QIcon, QCloseEvent, QKeySequence, QPainter, QClipboard, QColor, QPixmap
 
 from ballontranslator.utils.logger import logger as LOGGER
@@ -34,6 +34,7 @@ from ballontranslator.utils.config import (
     text_styles,
 )
 from ballontranslator.utils.proj_imgtrans import ProjImgTrans
+from ballontranslator.utils.io_utils import find_all_imgs
 from .canvas import Canvas
 from .configpanel import ConfigPanel
 from .module_manager import ModuleManager
@@ -167,6 +168,18 @@ class MainWindow(mainwindow_cls):
         self._llm_context_dirty = False
         self._page_list_request_id: int = 0
         self._page_list_items: Dict[str, QListWidgetItem] = {}
+        # Watches the open project's folder so images deleted, added or
+        # renamed in Explorer reload the page list (pcfg.auto_reload_project_folder).
+        # Headless batch runs open folders one after another and never watch.
+        self._folder_watcher: Optional[QFileSystemWatcher] = None
+        self._folder_reload_timer: Optional[QTimer] = None
+        self._watched_project_source = ''
+        if not shared.HEADLESS:
+            self._folder_watcher = QFileSystemWatcher(self)
+            self._folder_watcher.directoryChanged.connect(self._on_project_folder_changed)
+            self._folder_reload_timer = QTimer(self)
+            self._folder_reload_timer.setSingleShot(True)
+            self._folder_reload_timer.timeout.connect(self._reload_changed_project_folder)
 
         self.setupThread()
         self.setupUi()
@@ -825,6 +838,7 @@ class MainWindow(mainwindow_cls):
             self.updatePageList()
             self._llm_context_dirty = False
             self.opening_dir = False
+            self._watch_project_folder(directory)
             try:
                 from ballontranslator.utils.folder_history import FolderHistoryManager
                 pages = getattr(self.imgtrans_proj, 'pages', {})
@@ -884,10 +898,74 @@ class MainWindow(mainwindow_cls):
             self.titleBar.setTitleContent(osp.basename(self.imgtrans_proj.proj_path))
             self._llm_context_dirty = False
             self.opening_dir = False
+            self._watch_project_folder(json_path)
         except Exception as e:
             self.opening_dir = False
             create_error_dialog(e, self.tr('Failed to load project from') + json_path)
         
+    def _watch_project_folder(self, source: str) -> None:
+        """Watch the folder of the project just opened from ``source``.
+
+        ``source`` is the folder or project file it was opened from, so a
+        reload reopens it the same way.
+        """
+        if self._folder_watcher is None:
+            return
+        self._folder_reload_timer.stop()
+        watched = self._folder_watcher.directories()
+        if watched:
+            self._folder_watcher.removePaths(watched)
+        self._watched_project_source = source
+        directory = self.imgtrans_proj.directory
+        if directory and osp.isdir(directory):
+            self._folder_watcher.addPath(directory)
+
+    def _on_project_folder_changed(self, _path: str) -> None:
+        # Explorer deletes a selection one file at a time and saving the
+        # project writes into the folder too; wait for the burst to end.
+        if pcfg.auto_reload_project_folder:
+            self._folder_reload_timer.start(500)
+
+    def _project_reload_must_wait(self) -> bool:
+        module_manager = self.module_manager
+        return (
+            self.opening_dir
+            or module_manager.imgtrans_thread.isRunning()
+            or module_manager.inpaint_thread.isRunning()
+            or self.canvas.editing_textblkitem is not None
+            or QApplication.mouseButtons() != Qt.MouseButton.NoButton
+            or QApplication.activeModalWidget() is not None
+            or QApplication.activePopupWidget() is not None
+        )
+
+    def _reload_changed_project_folder(self) -> None:
+        proj = self.imgtrans_proj
+        directory = proj.directory
+        if (
+            not pcfg.auto_reload_project_folder
+            or not directory
+            or not osp.isdir(directory)
+            or not self._watched_project_source
+        ):
+            return
+        try:
+            images = set(find_all_imgs(directory))
+        except OSError as error:
+            LOGGER.warning('Cannot list %s: %s', directory, error)
+            return
+        # The app's own saves also touch the folder; only a different set of
+        # page images is worth a reload.
+        if images == set(proj.pages):
+            return
+        if self._project_reload_must_wait():
+            # A translation run, text edit, drag or dialog still uses the
+            # current pages; try again once it is likely done.
+            self._folder_reload_timer.start(1000)
+            return
+        LOGGER.info('Images in %s changed outside the app; reloading the folder.', directory)
+        self.conditional_save()
+        self.OpenProj(self._watched_project_source)
+
     def updatePageList(self):
         self._page_list_request_id += 1
         req_id = self._page_list_request_id

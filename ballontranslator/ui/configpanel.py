@@ -884,6 +884,11 @@ class ConfigPanel(OutsideClickFramelessMixin, FramelessWindow):
         self.check_update_on_startup_checker, _ = applicationConfigPanel.addCheckBox(self.tr('Check update on startup'))
         self.check_update_on_startup_checker.stateChanged.connect(self.on_check_update_onstartup_changed)
 
+        self.auto_reload_folder_checker, _ = applicationConfigPanel.addCheckBox(
+            self.tr('Reload the open folder when its images change')
+        )
+        self.auto_reload_folder_checker.stateChanged.connect(self.on_auto_reload_folder_changed)
+
         self.remember_window_size_checker, _ = applicationConfigPanel.addCheckBox(
             self.tr('Remember window size and state')
         )
@@ -1526,6 +1531,9 @@ class ConfigPanel(OutsideClickFramelessMixin, FramelessWindow):
     def on_check_update_onstartup_changed(self):
         pcfg.check_update_on_startup = self.check_update_on_startup_checker.isChecked()
 
+    def on_auto_reload_folder_changed(self):
+        pcfg.auto_reload_project_folder = self.auto_reload_folder_checker.isChecked()
+
     def on_remember_window_size_changed(self):
         pcfg.remember_window_size = self.remember_window_size_checker.isChecked()
 
@@ -1874,6 +1882,7 @@ class ConfigPanel(OutsideClickFramelessMixin, FramelessWindow):
         if pcfg.open_recent_on_startup:
             self.open_on_startup_checker.setChecked(True)
         self.check_update_on_startup_checker.setChecked(pcfg.check_update_on_startup)
+        self.auto_reload_folder_checker.setChecked(pcfg.auto_reload_project_folder)
         self.remember_window_size_checker.setChecked(
             getattr(pcfg, 'remember_window_size', True)
         )

@@ -408,6 +408,22 @@ class TestFolderLauncherDialogUI(unittest.TestCase):
                     [win.pageList.item(row).text() for row in range(win.pageList.count())],
                     ['002.png', '003.png'],
                 )
+
+                # Deleting a page in Explorer reloads the open folder by itself.
+                from qtpy.QtTest import QTest
+                os.remove(osp.join(proj_dir, '002.png'))
+                for _ in range(100):
+                    if list(win.imgtrans_proj.pages) == ['003.png']:
+                        break
+                    QTest.qWait(50)
+                self.assertEqual(list(win.imgtrans_proj.pages), ['003.png'])
+                self.assertEqual(win.pageList.count(), 1)
+
+                # With the option off, the page list waits for a manual reopen.
+                with mock.patch.object(pcfg, 'auto_reload_project_folder', False):
+                    imwrite(osp.join(proj_dir, '004.png'), np.full((32, 24, 3), 255, np.uint8))
+                    QTest.qWait(1200)
+                    self.assertEqual(list(win.imgtrans_proj.pages), ['003.png'])
             finally:
                 win.close()
                 win.deleteLater()
