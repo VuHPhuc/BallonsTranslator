@@ -1,4 +1,5 @@
 import os
+import os.path as osp
 import sys
 import unittest
 
@@ -115,16 +116,50 @@ class TestFolderLauncherDialogUI(unittest.TestCase):
             dialog.deleteLater()
 
     def test_mainwindow_has_clean_workspace(self):
+        # MainWindow registers its view widgets globally, so a process can
+        # build it only once; the folder-opening checks share this window and
+        # close it while the temporary project still exists.
+        import tempfile
+        from unittest import mock
+        import numpy as np
         from ballontranslator.ui.mainwindow import MainWindow
-        win = MainWindow(self.app, pcfg, open_dir='')
-        try:
-            # Main window central widget is comicTransSplitter
-            self.assertEqual(win.centralStackWidget.currentWidget(), win.comicTransSplitter)
-            # showFolderHistoryDialog method is present and callable
-            self.assertTrue(callable(win.showFolderHistoryDialog))
-        finally:
-            win.close()
-            win.deleteLater()
+        from ballontranslator.utils import proj_imgtrans
+        from ballontranslator.utils.io_utils import imwrite
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_dir = osp.join(tmp, 'chapter')
+            os.makedirs(proj_dir)
+            for name in ('001.png', '002.png'):
+                imwrite(osp.join(proj_dir, name), np.full((32, 24, 3), 255, np.uint8))
+            history = FolderHistoryManager(file_path=osp.join(tmp, 'history.json'))
+            win = MainWindow(self.app, pcfg, open_dir='')
+            try:
+                # Main window central widget is comicTransSplitter
+                self.assertEqual(win.centralStackWidget.currentWidget(), win.comicTransSplitter)
+                # showFolderHistoryDialog method is present and callable
+                self.assertTrue(callable(win.showFolderHistoryDialog))
+
+                # Opening a folder decodes its first page exactly once.
+                with mock.patch.object(FolderHistoryManager, '_instance', history), \
+                     mock.patch.object(proj_imgtrans, 'imread', wraps=proj_imgtrans.imread) as imread_spy:
+                    win.OpenProj(proj_dir)
+                first_page = osp.normpath(osp.join(proj_dir, '001.png'))
+                page_reads = [
+                    call for call in imread_spy.call_args_list
+                    if osp.normpath(call.args[0]) == first_page
+                ]
+                self.assertEqual(len(page_reads), 1)
+                self.assertEqual(win.imgtrans_proj.current_img, '001.png')
+                self.assertEqual(win.pageList.currentItem().text(), '001.png')
+                self.assertEqual(win.imgtrans_proj.img_array.shape[:2], (32, 24))
+
+                # Switching pages after opening still loads the new page.
+                win.pageList.setCurrentRow(1)
+                self.assertEqual(win.imgtrans_proj.current_img, '002.png')
+                self.assertIsNotNone(win.imgtrans_proj.img_array)
+            finally:
+                win.close()
+                win.deleteLater()
 
     def test_launch_exits_when_folder_dialog_rejected(self):
         from unittest import mock

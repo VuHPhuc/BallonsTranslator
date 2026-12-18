@@ -1098,7 +1098,17 @@ class MainWindow(mainwindow_cls):
             self.st_manager.clearSceneTextitems(
                 SceneTextReplacementReason.PAGE_CHANGE
             )
-            self.imgtrans_proj.set_current_img(item.text())
+            proj = self.imgtrans_proj
+            # Loading a project already decodes its current page (image, mask,
+            # inpainted); selecting that same page in the freshly built list
+            # must not decode it a second time while the folder is opening.
+            already_loaded = (
+                self.opening_dir
+                and proj.current_img == item.text()
+                and proj.img_array is not None
+            )
+            if not already_loaded:
+                proj.set_current_img(item.text())
             self.llmContextEditor.set_page(item.text())
             self.canvas.clear_undostack(update_saved_step=True)
             self.canvas.updateCanvas()
