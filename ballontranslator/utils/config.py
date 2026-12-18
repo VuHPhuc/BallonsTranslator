@@ -701,6 +701,12 @@ class ProgramConfig(Config):
                 config_dict.pop('global_fontformat')
         warn_ignored_legacy_effects(effect_notices, 'program config')
 
+        # nested_dataclass drops unknown keys silently; say so once; the key
+        # is not written back, so the warning does not repeat after a save.
+        for name in sorted(config_dict.keys() - ProgramConfig.annotations_set()):
+            LOGGER.warning('Discard unknown or retired config option %s.', name)
+            config_dict.pop(name)
+
         config = ProgramConfig(**config_dict)
         portable_effects = without_project_raster_effects(
             config.global_fontformat.text_effects
