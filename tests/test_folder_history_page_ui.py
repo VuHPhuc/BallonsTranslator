@@ -357,10 +357,11 @@ class TestFolderLauncherDialogUI(unittest.TestCase):
             history = FolderHistoryManager(file_path=osp.join(tmp, 'history.json'))
             temp_config = mock.patch.object(shared, 'CONFIG_PATH', osp.join(tmp, 'config.json'))
             temp_history = mock.patch.object(FolderHistoryManager, '_instance', history)
-            temp_config.start()
-            temp_history.start()
-            self.addCleanup(temp_history.stop)
-            self.addCleanup(temp_config.stop)
+            # No startup network update check from a test window.
+            no_update_check = mock.patch.object(pcfg, 'check_update_on_startup', False)
+            for patcher in (temp_config, temp_history, no_update_check):
+                patcher.start()
+                self.addCleanup(patcher.stop)
             win = MainWindow(self.app, pcfg, open_dir='')
             try:
                 # Main window central widget is comicTransSplitter

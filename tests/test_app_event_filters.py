@@ -1,6 +1,7 @@
 import gc
 import os
 import sys
+import tempfile
 import unittest
 import weakref
 from unittest.mock import patch
@@ -125,6 +126,12 @@ class AppEventFilterOrderingTest(unittest.TestCase):
             return QColor(1, 2, 3)
 
         QColorDialog.getColor = staticmethod(fake_get_color)
+        # Closing the colour dialog saves custom colours to the config file.
+        config_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(config_dir.cleanup)
+        temp_config = patch.object(shared, 'CONFIG_PATH', os.path.join(config_dir.name, 'config.json'))
+        temp_config.start()
+        self.addCleanup(temp_config.stop)
         try:
             event = QMouseEvent(
                 QEvent.Type.MouseButtonPress,

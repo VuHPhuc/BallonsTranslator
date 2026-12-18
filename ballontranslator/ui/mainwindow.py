@@ -199,13 +199,10 @@ class MainWindow(mainwindow_cls):
         show_release_info = exec_args.get('show_release_info', False)
         if not shared.HEADLESS and (show_release_info or pcfg.check_update_on_startup):
             # Defer startup update checks until the event loop can paint progress.
-            QTimer.singleShot(
-                500,
-                lambda: self.check_for_updates(
-                    manual=False,
-                    show_release_info=show_release_info,
-                ),
-            )
+            # A bound slot ties the timer to this window, so a window deleted
+            # first (tests, early quit) never reaches its deleted widgets.
+            self._startup_show_release_info = show_release_info
+            QTimer.singleShot(500, self._run_startup_update_check)
         # The callbacks cannot run until construction returns to the event loop.
         QTimer.singleShot(0, start_effect_paint_numba_warmup)
         QTimer.singleShot(0, start_grid_numba_warmup)
@@ -659,6 +656,12 @@ class MainWindow(mainwindow_cls):
             return
         self._llm_context_dirty = True
         self.canvas.setProjSaveState(True)
+
+    def _run_startup_update_check(self) -> None:
+        self.check_for_updates(
+            manual=False,
+            show_release_info=self._startup_show_release_info,
+        )
 
     def check_for_updates(self, manual: bool = True, show_release_info: bool = False) -> None:
         if self.update_thread.isBusy():
